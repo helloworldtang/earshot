@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import threading
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
@@ -43,6 +44,48 @@ _LEVEL_BLOCKS = "▁▂▃▄▅▆▇█"
 
 # 各摄入路线的默认 tag(与来源语义对齐,不再是清一色「旁听」);手动补投无来源,用通用词
 DEFAULT_TAG_BY_SOURCE = {"listen": "旁听", "video": "视频字幕", "audio": "本地转写", "ocr": "硬字幕"}
+
+
+def _char_cols(ch: str) -> int:
+    """单字符显示列宽(保守上界):组合符 0 列,全角/宽/歧义宽(A)按 2 列,其余 1 列。
+
+    歧义宽(…、×、↪ 等)按 2 计:CJK 终端常渲染 2 列,按 1 计会低估宽度、
+    截完仍超宽,原行刷新前提被破坏——宁可早截,不可溢出。
+    """
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("F", "W", "A") else 1
+
+
+def _clip_cols(text: str, max_cols: int) -> str:
+    """按显示列宽截到单行:超宽时尾锚定(保最新词,粗稿看的是刚说出口的),头部加 …。
+
+    原行刷新(``\r\033[K``)的前提是整行只占一个视觉行;超宽换行后 ``\r`` 只回
+    最后一个视觉行行首,上方旧行清不掉、每次刷新泄漏一行旧快照(实时字幕
+    「复读墙」根因)。截后显示列数必 ≤ max_cols(空串除外)。
+    """
+    if max_cols <= 0:
+        return ""  # 窄到放不下任何内容:宁空不溢
+    if sum(_char_cols(c) for c in text) <= max_cols:
+        return text
+    budget = max_cols - _char_cols("…")
+    if budget <= 0:
+        return ""
+    kept: list[str] = []
+    used = 0
+    for ch in reversed(text):
+        w = _char_cols(ch)
+        if used + w > budget:
+            break
+        kept.append(ch)
+        used += w
+    return f"…{''.join(reversed(kept))}"
+
+
+def _caption_line(text: str) -> str:
+    """粗稿行单行化:按终端当前列宽截断(每次现取,窗口拉窄/拉宽都安全)。"""
+    avail = shutil.get_terminal_size().columns - 6  # 6 列 = 前缀「  ↪ 」(保守计)+ 光标余量
+    return _clip_cols(text, max(avail, 4))
 
 
 def _add_common(p: argparse.ArgumentParser) -> None:
@@ -279,7 +322,7 @@ def cmd_listen(args: argparse.Namespace, settings: Settings) -> int:
         def _show_partial(text: str) -> None:
             nonlocal cap_open
             with cap_lock:
-                print(f"\r\033[K  ↪ {text}", end="", flush=True)  # 粗稿原行刷新(不换行=可被改写)
+                print(f"\r\033[K  ↪ {_caption_line(text)}", end="", flush=True)  # 原行刷新(截单行:超宽换行会泄漏旧行)
                 cap_open = True
 
         def _show(text: str) -> None:

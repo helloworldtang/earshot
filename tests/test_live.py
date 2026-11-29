@@ -265,3 +265,61 @@ def test_lang_flag_wired_on_local_routes() -> None:
     parser = build_parser()
     assert parser.parse_args(["listen"]).lang == "zh"
     assert parser.parse_args(["audio", "x.mp3", "--lang", "auto"]).lang == "auto"
+
+
+# ---- 粗稿行单行化(复读墙根因修复:超宽换行后 \r\033[K 清不干净,逐次泄漏旧行)----
+
+
+def _cols(text: str) -> int:
+    from earshot.cli import _char_cols
+
+    return sum(_char_cols(c) for c in text)
+
+
+def test_caption_line_clips_cjk_by_columns_not_chars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """质量点:按显示列宽截,不按字符数——60 个中文字=120 列,100 列终端必截。"""
+    from earshot.cli import _caption_line
+
+    monkeypatch.setenv("COLUMNS", "100")
+    text = "和" * 60
+    out = _caption_line(text)
+    assert _cols(out) <= 94  # 单行不变量:可用列 = 100 - 6(前缀+光标余量)
+    assert out.startswith("…")  # 超宽才加省略号
+    assert text.endswith(out.removeprefix("…"))  # 尾锚定:保最新词
+
+
+def test_caption_line_short_text_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
+    """质量点:不超宽原样返回,不注入省略号、不改内容。"""
+    from earshot.cli import _caption_line
+
+    monkeypatch.setenv("COLUMNS", "100")
+    assert _caption_line("今天天气不错") == "今天天气不错"
+
+
+def test_caption_line_ascii_counts_one_column(monkeypatch: pytest.MonkeyPatch) -> None:
+    """质量点:ASCII 每字符 1 列,长英文粗稿同样按列截断。"""
+    from earshot.cli import _caption_line
+
+    monkeypatch.setenv("COLUMNS", "50")
+    out = _caption_line("a" * 200)
+    assert len(out) <= 44  # 可用列 = 50 - 6;ASCII 字符数=列数
+    assert out.startswith("…")
+
+
+def test_caption_line_stays_single_row_while_growing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """质量点(复读墙回归):粗稿逐字增长到远超终端宽,每步上屏行都不得超可用列。"""
+    from earshot.cli import _caption_line
+
+    monkeypatch.setenv("COLUMNS", "100")
+    base = "和人之间从来不只有对错还有权利规则和利益的拉扯" * 4  # 180 字 ≈ 360 列
+    for i in range(1, len(base) + 1):
+        assert _cols(_caption_line(base[:i])) <= 94
+
+
+def test_caption_line_narrow_terminal_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """质量点:极窄终端(COLUMNS=8)不炸、不溢,截后仍单行。"""
+    from earshot.cli import _caption_line
+
+    monkeypatch.setenv("COLUMNS", "8")
+    out = _caption_line("超宽文本" * 50)
+    assert _cols(out) <= max(8 - 6, 4)  # 下限托底 4 列
