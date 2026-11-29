@@ -6,6 +6,7 @@ from pathlib import Path
 from earshot.compose import (
     NoteMeta,
     add_punctuation,
+    collapse_replays,
     derive_title,
     drop_cta,
     format_duration,
@@ -19,6 +20,10 @@ from earshot.transcribe import Segment
 
 def _seg(start: float, end: float, text: str) -> Segment:
     return Segment(start_s=start, end_s=end, text=text)
+
+
+def _replay_segs(texts: list[str], gap_s: float = 10.0) -> list[Segment]:
+    return [_seg(i * gap_s, i * gap_s + gap_s - 1.0, t) for i, t in enumerate(texts)]
 
 
 def test_group_paragraphs_splits_on_gap() -> None:
@@ -175,3 +180,67 @@ def test_drop_cta_keeps_long_content_mentioning_keywords() -> None:
 def test_drop_cta_empty_when_all_cta() -> None:
     segments = [Segment(0.0, 2.0, "谢谢观看"), Segment(3.0, 5.0, "一键三连")]
     assert drop_cta(segments) == []
+
+
+# ---- 重听/循环折叠(collapse_replays,listen/audio 路线专用)----
+
+
+def test_collapse_replays_misaligned_second_pass_fully_folded() -> None:
+    """质量点(用户实录回归):两轮同内容、ASR 错误不重合且 VAD 边界错位——
+    第二轮全折叠、首遍逐字保留、单一标记并按时间轴归位。"""
+    r1 = [
+        "差距真的很大。第一个段位，青铜段位天天跟着豆包deps唠嗑，聊完，觉得AI无所不能，然后觉得自己。",
+        "也跟着无所不能了。",
+        "第二个段位，白银段位。",
+        "唱gPTcloud见面来轮流宠幸。",
+        "第五个段位，王者段位直接开AI公司，模型还没训练出来，估值已经几十亿美元。",
+        "你现在是哪个段位？",
+        "评论区来聊聊吧。",
+    ]
+    r2 = [
+        "现在的AI从业者段位差距真的很大。第一个段位，青铜段位天天跟着豆包deps唠嗑，聊完觉得AI5。",
+        "无所不能，然后觉得自己也跟着无所不能了。",
+        "第二个段位，白银段位。",
+        "畅的gPcloud见面来轮流宠幸。",
+        "第五个段位。",
+        "王者段位直接开AI公司，模型还没训练出来，估值已经几十亿美元。",
+        "你现在是哪个段位？",
+        "评论区来聊聊吧。",
+    ]
+    out, n = collapse_replays(_replay_segs(r1 + r2))
+    assert n == len(r2)  # 第二轮全折叠
+    assert [s.text for s in out[: len(r1)]] == r1  # 首遍逐字保留
+    marks = [s for s in out if s.text.startswith("(重听/循环播放")]
+    assert len(marks) == 1 and f"重复 {len(r2)} 段已折叠" in marks[0].text
+    assert marks[0].start_s >= _replay_segs(r1)[-1].start_s  # 标记时间位在第一遍之后
+
+
+def test_collapse_replays_exact_loop_keeps_first_round_only() -> None:
+    """质量点:同文本精确循环(短视频自动循环)——只留第一遍,其余并成一个标记。"""
+    texts = ["今天讲光合作用。", "光反应发生在类囊体膜上。"]
+    out, n = collapse_replays(_replay_segs(texts * 3))
+    assert n == 4  # 第 2、3 轮全部
+    assert [s.text for s in out if not s.text.startswith("(")] == texts
+    assert sum(s.text.startswith("(") for s in out) == 1
+
+
+def test_collapse_replays_replay_folded_extension_kept() -> None:
+    """质量点:重听一遍后接着讲新内容——重复折叠,新延伸一字不动。"""
+    texts = ["第一个知识点。", "第二个知识点。", "第一个知识点。", "第二个知识点我们接着深入讲。"]
+    out, n = collapse_replays(_replay_segs(texts))
+    assert n == 1  # 只有重听的那一段
+    assert out[-1].text == texts[3]  # 新延伸保留在末尾
+
+
+def test_collapse_replays_gap_beyond_window_not_folded() -> None:
+    """质量点:远超时间窗的呼应(如 20 分钟后重复一句)不折叠——窗口闸门生效。"""
+    out, n = collapse_replays([_seg(0.0, 4.0, "开场白。"), _seg(1200.0, 1204.0, "开场白。")])
+    assert n == 0
+    assert len(out) == 2
+
+
+def test_collapse_replays_empty_and_single_passthrough() -> None:
+    """质量点:空输入与单段输入原样返回,零折叠。"""
+    assert collapse_replays([]) == ([], 0)
+    one = _replay_segs(["只有一段。"])
+    assert collapse_replays(one) == (one, 0)

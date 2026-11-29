@@ -108,6 +108,52 @@ def test_run_pipeline_default_tag_follows_source(monkeypatch: pytest.MonkeyPatch
     assert captured["tags"] == ["视频字幕"]
 
 
+def _tty_input(monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
+    """伪 tty + 定向应答:让 _run_pipeline 走交互确认分支。"""
+    import sys
+
+    monkeypatch.setattr(sys, "stdin", type("FakeTty", (), {"isatty": lambda self: True})())
+    monkeypatch.setattr("builtins.input", lambda *_: answer)
+
+
+def _replay_segments() -> list[Segment]:
+    texts = ["第一个段位青铜天天唠嗑。", "第二个段位白银轮流宠幸。"]
+    first = [Segment(i * 10.0, i * 10.0 + 8.0, t) for i, t in enumerate(texts)]
+    second = [Segment(100.0 + i * 10.0, 100.0 + i * 10.0 + 8.0, t) for i, t in enumerate(texts)]
+    return first + second
+
+
+def test_run_pipeline_replay_folded_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys) -> None:  # type: ignore[no-untyped-def]
+    """质量点:listen 路线重复内容默认折叠投递——投出的 md 含标记、不含第二轮。"""
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(cli, "_do_deliver", lambda *a: captured.update(md=a[1]) or 0)
+    _tty_input(monkeypatch, "")  # 回车=投递(折叠版)
+    args = cli.build_parser().parse_args(["listen", "--out", str(tmp_path)])
+    meta = NoteMeta(started_at=datetime.now(), duration_s=1.0, device="-", source="listen", note="")
+    rc = cli._run_pipeline(_replay_segments(), meta, args, _settings())
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "已折叠 2 段重复内容" in out
+    md = str(captured["md"])
+    assert "重复 2 段已折叠" in md  # 标记进笔记
+    assert md.count("白银") == 1  # 第二遍没进笔记
+
+
+def test_run_pipeline_replay_k_delivers_original(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """质量点:[k] 反悔——原样投递(两遍都在、无标记),盘上笔记同步回写。"""
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(cli, "_do_deliver", lambda *a: captured.update(md=a[1], path=a[2]) or 0)
+    _tty_input(monkeypatch, "k")
+    args = cli.build_parser().parse_args(["listen", "--out", str(tmp_path)])
+    meta = NoteMeta(started_at=datetime.now(), duration_s=1.0, device="-", source="listen", note="")
+    rc = cli._run_pipeline(_replay_segments(), meta, args, _settings())
+    assert rc == 0
+    md = str(captured["md"])
+    assert "已折叠" not in md  # 无折叠标记
+    assert md.count("白银") == 2  # 两遍都在
+    assert Path(str(captured["path"])).read_text(encoding="utf-8") == md  # 盘上=所投
+
+
 def _settings_home(home: Path) -> Settings:
     return Settings(
         home=home,

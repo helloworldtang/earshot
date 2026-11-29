@@ -20,6 +20,7 @@ from earshot.capture import blackhole_missing_hint, list_capture_devices, pick_d
 from earshot.compose import (
     NoteMeta,
     add_punctuation,
+    collapse_replays,
     derive_title,
     drop_cta,
     group_paragraphs,
@@ -211,10 +212,21 @@ def _run_pipeline(
         return EXIT_NO_CONTENT
 
     segments = add_punctuation(segments)  # 无标点转写(B站AI字幕)按时间轴补齐;已有标点自动跳过
+    original_segments: list[Segment] | None = None
+    folded = 0
+    if meta.source in ("listen", "audio"):  # 重听/循环折叠只对实时采集路线有意义(平台字幕无重放)
+        original_segments = segments
+        segments, folded = collapse_replays(segments)
+        if folded:
+            print(f"已折叠 {folded} 段重复内容(重听/循环播放)")
     title = derive_title(segments, args.title)
     tags = args.tag if args.tag else [DEFAULT_TAG_BY_SOURCE.get(meta.source, "剪藏")]
-    paragraphs = ["".join(s.text for s in group) for group in group_paragraphs(segments, chapter_breaks=chapter_breaks)]
-    md = render_markdown(meta, paragraphs, title)
+
+    def _compose(segs: list[Segment]) -> tuple[str, list[str]]:
+        paras = ["".join(s.text for s in group) for group in group_paragraphs(segs, chapter_breaks=chapter_breaks)]
+        return render_markdown(meta, paragraphs=paras, title=title), paras
+
+    md, paragraphs = _compose(segments)
 
     outbox = args.out if args.out else settings.outbox
     outbox.mkdir(parents=True, exist_ok=True)
@@ -228,14 +240,21 @@ def _run_pipeline(
         print(para + "\n")
     print("=== 内容结束 ===")
     if sys.stdin.isatty() and not args.yes:
+        prompt = "[回车] 投递 | [q] 放弃投递(笔记保留): "
+        if folded:
+            prompt = f"[回车] 投递(已折叠 {folded} 段重复) | [k] 原样投递 | [q] 放弃投递(笔记保留): "
         try:
-            answer = input("[回车] 投递 | [q] 放弃投递(笔记保留): ").strip().lower()
+            answer = input(prompt).strip().lower()
         except (KeyboardInterrupt, EOFError):
             print("\n已中断;笔记保留在 outbox")
             return EXIT_OK
         if answer == "q":
             print("已放弃投递;笔记保留在 outbox,可稍后编辑后手动 ingest")
             return EXIT_OK
+        if answer == "k" and original_segments is not None:
+            md, paragraphs = _compose(original_segments)  # 反悔:不折叠投原样
+            md_path.write_text(md, encoding="utf-8")  # 盘上笔记与所投内容保持一致
+            print(f"已改按原样投递;笔记已回写: {md_path}")
 
     if args.deliver == "none":
         print("跳过投递(--deliver none)")

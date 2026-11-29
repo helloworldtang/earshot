@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from earshot.transcribe import Segment
@@ -36,6 +37,114 @@ def drop_cta(segments: list[Segment]) -> list[Segment]:
 def _is_cta(text: str) -> bool:
     t = text.strip()
     return len(t) <= CTA_MAX_CHARS and any(p.search(t) for p in CTA_PATTERNS)
+
+
+REPLAY_SIMILARITY = 0.85  # 重听折叠阈值:两轮 ASR 同音字各错各的,实测相似度 0.88~0.98;同内容直读 ~1.0
+REPLAY_LOOKBACK = 30  # 往前比对的保留段窗口(个)
+REPLAY_WINDOW_S = 600.0  # 且距上一保留段不超过该秒数——更早的重放/呼应不折叠
+REPLAY_JOIN_MAX = 3  # 边界错位容忍:两轮 VAD 切分不同,新/旧两侧各允许 1~3 个连续段拼接对齐
+REPLAY_BUFFER = REPLAY_JOIN_MAX  # 缓存未定性新段的上限,攒满才放行最老一段(等跨段对齐窗口)
+
+
+_REPLAY_PUNCT = re.compile(r"[\s，。、；：？?!,.·…—（）()「」『』\"']+")
+
+
+def collapse_replays(segments: list[Segment]) -> tuple[list[Segment], int]:
+    """折叠重听/循环播放产生的重复段(纯函数,listen/audio 路线用):首遍保留,
+    重复段折成留痕标记行,返回 (新段列表, 折叠段数)。
+
+    外放收音时短视频自动循环、或用户觉得前文转得差而重听,都会把同内容再录
+    一遍。两轮 ASR 错误不重合(同音字各错各的),精确匹配抓不住,按去标点
+    文本的相似度比对(difflib,阈值 0.85,与 ocr 路线 MERGE_SIMILARITY 同思路
+    更收紧);切分边界不同,新/旧两侧各允许 1~3 个连续段拼接对齐。只删冗余
+    不删信息:讲课刻意重复、歌词副歌折叠后仍留「重复 N 段已折叠」标记可查。
+    """
+    out: list[Segment] = []  # 输出:真段 + 折叠标记段
+    ref: list[Segment] = []  # 参与比对的真段(标记段不入,防标记文本自己撞上相似度)
+    pending: list[Segment] = []  # 尚未定性的新段:单段判不了时等跨段窗口
+    n_folded = 0
+    run = 0  # 当前连着的折叠段数
+    run_start = 0.0
+    run_end = 0.0
+
+    def _norm(text: str) -> str:
+        return _REPLAY_PUNCT.sub("", text)
+
+    def _flush_run() -> None:
+        nonlocal run
+        if run:
+            out.append(Segment(start_s=run_start, end_s=run_end, text=f"(重听/循环播放,重复 {run} 段已折叠)"))
+            run = 0
+
+    def _keep(seg: Segment) -> None:
+        _flush_run()  # 连着的折叠被真内容打断,标记行落在真内容之前
+        out.append(seg)
+        ref.append(seg)
+
+    def _best_old_ratio(joined_new: str, start_s: float) -> float:
+        """joined_new 对旧保留内容(1~3 连段拼接,近窗优先)的最高相似度。"""
+        if not ref or start_s - ref[-1].end_s > REPLAY_WINDOW_S:
+            return 0.0
+        recent = [_norm(s.text) for s in ref[-REPLAY_LOOKBACK:]]
+        best = 0.0
+        for i in range(len(recent) - 1, -1, -1):  # 从最近往前扫,循环重放首轮即高命中
+            acc = ""
+            for w in range(1, REPLAY_JOIN_MAX + 1):
+                if i + w > len(recent):
+                    break
+                acc = acc + recent[i + w - 1]
+                r = SequenceMatcher(None, joined_new, acc).ratio()
+                if r > best:
+                    best = r
+        return best
+
+    def _classify_pending() -> None:
+        nonlocal n_folded, run, run_start, run_end
+        while pending:
+            # 新侧取「最近 1~3 段」后缀窗、旧侧 1~3 连段拼接,各算相似度取最优:
+            # 判定锚在最新内容上,缓存头里等着的上一轮尾段不会被新窗连坐折叠
+            best_k, best_r = 0, 0.0
+            for k in range(1, min(REPLAY_JOIN_MAX, len(pending)) + 1):
+                window = pending[len(pending) - k :]
+                joined = "".join(_norm(s.text) for s in window)
+                if not joined:
+                    continue
+                r = _best_old_ratio(joined, window[0].start_s)
+                if r > best_r:
+                    best_k, best_r = k, r
+            if best_k and best_r >= REPLAY_SIMILARITY:
+                n_folded += best_k
+                if run == 0:
+                    run_start = pending[len(pending) - best_k].start_s
+                run += best_k
+                run_end = pending[-1].end_s
+                del pending[len(pending) - best_k :]
+                continue
+            if len(pending) >= REPLAY_BUFFER:
+                _keep(pending.pop(0))  # 攒满仍判不了:放行最老一段,其余继续等窗口
+            else:
+                return  # 段数不足,等下一段来了再试(可能要跨段拼)
+
+    for seg in segments:
+        pending.append(seg)
+        _classify_pending()
+    while pending:  # 收尾:逐段放行,每放行一段就重判一次(余段可能以它为比对锚)
+        _keep(pending.pop(0))
+        _classify_pending()
+    _flush_run()
+    out.sort(key=lambda s: s.start_s)  # 标记行按折叠区起点归位(缓存放行不改变时间轴)
+    merged: list[Segment] = []
+    for seg in out:  # 排序后才相邻的折叠标记(缓存放行错位所致)并成一行
+        if seg.text.startswith("(重听/循环播放") and merged and merged[-1].text.startswith("(重听/循环播放"):
+            prev = merged[-1]
+            a = int(str(prev.text).split("重复 ")[1].split(" 段")[0])
+            b = int(str(seg.text).split("重复 ")[1].split(" 段")[0])
+            merged[-1] = Segment(
+                start_s=prev.start_s, end_s=max(prev.end_s, seg.end_s), text=f"(重听/循环播放,重复 {a + b} 段已折叠)"
+            )
+        else:
+            merged.append(seg)
+    return merged, n_folded
 
 
 @dataclass(frozen=True, slots=True)
