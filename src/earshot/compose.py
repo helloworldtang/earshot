@@ -39,7 +39,9 @@ def _is_cta(text: str) -> bool:
     return len(t) <= CTA_MAX_CHARS and any(p.search(t) for p in CTA_PATTERNS)
 
 
-REPLAY_SIMILARITY = 0.85  # 重听折叠阈值:两轮 ASR 同音字各错各的,实测相似度 0.88~0.98;同内容直读 ~1.0
+REPLAY_SIMILARITY = 0.85  # 重听折叠主通道阈值:两轮 ASR 同音字各错各的,实测相似度 0.88~0.98;同内容直读 ~1.0
+REPLAY_CONTAINMENT = 0.9  # 碎片兜底通道阈值:主通道无窗可折时,单段 ≥90% 包含在旧候选里也算重复
+REPLAY_MIN_NEW_CHARS = 4  # 碎片通道下限:过短的段(单字应答)不按包含度折,防误吞泛用短语
 REPLAY_LOOKBACK = 30  # 往前比对的保留段窗口(个)
 REPLAY_WINDOW_S = 600.0  # 且距上一保留段不超过该秒数——更早的重放/呼应不折叠
 REPLAY_JOIN_MAX = 3  # 边界错位容忍:两轮 VAD 切分不同,新/旧两侧各允许 1~3 个连续段拼接对齐
@@ -55,9 +57,13 @@ def collapse_replays(segments: list[Segment]) -> tuple[list[Segment], int]:
 
     外放收音时短视频自动循环、或用户觉得前文转得差而重听,都会把同内容再录
     一遍。两轮 ASR 错误不重合(同音字各错各的),精确匹配抓不住,按去标点
-    文本的相似度比对(difflib,阈值 0.85,与 ocr 路线 MERGE_SIMILARITY 同思路
-    更收紧);切分边界不同,新/旧两侧各允许 1~3 个连续段拼接对齐。只删冗余
-    不删信息:讲课刻意重复、歌词副歌折叠后仍留「重复 N 段已折叠」标记可查。
+    文本的相似度比对(difflib)。三层判定:①主通道——新侧「最近 1~3 段」
+    后缀窗 × 旧侧 1~3 连段拼接,整段 ratio ≥ 0.85 择优折叠;②碎片兜底——
+    主通道无窗可折时,单段 ≥90% 包含在旧候选里(VAD 把句子切得更碎)也折;
+    ③放行终检——段被保留前 solo 补测一次(缓存头被尾部连折叠饿着排不上队
+    的孤儿,放行瞬间必被测到)。切分边界不同,新/旧两侧各允许 1~3 段拼接
+    对齐。只删冗余不删信息:讲课刻意重复、歌词副歌折叠后仍留「重复 N 段
+    已折叠」标记可查。
     """
     out: list[Segment] = []  # 输出:真段 + 折叠标记段
     ref: list[Segment] = []  # 参与比对的真段(标记段不入,防标记文本自己撞上相似度)
@@ -77,12 +83,25 @@ def collapse_replays(segments: list[Segment]) -> tuple[list[Segment], int]:
             run = 0
 
     def _keep(seg: Segment) -> None:
+        nonlocal n_folded, run, run_start, run_end
+        # 放行前 solo 终检(第三道):缓存头可能在尾部连折叠时饿着排不到队,
+        # 放行瞬间补测一次——是重复就折,别让孤儿原样溜进笔记
+        joined = _norm(seg.text)
+        if joined and (
+            _best_old_ratio(joined, seg.start_s) >= REPLAY_SIMILARITY or _contained_in_old(joined, seg.start_s)
+        ):
+            n_folded += 1
+            if run == 0:
+                run_start = seg.start_s
+            run += 1
+            run_end = seg.end_s
+            return
         _flush_run()  # 连着的折叠被真内容打断,标记行落在真内容之前
         out.append(seg)
         ref.append(seg)
 
     def _best_old_ratio(joined_new: str, start_s: float) -> float:
-        """joined_new 对旧保留内容(1~3 连段拼接,近窗优先)的最高相似度。"""
+        """joined_new 对旧保留内容(1~3 连段拼接,近窗优先)的最高相似度(主通道)。"""
         if not ref or start_s - ref[-1].end_s > REPLAY_WINDOW_S:
             return 0.0
         recent = [_norm(s.text) for s in ref[-REPLAY_LOOKBACK:]]
@@ -98,10 +117,41 @@ def collapse_replays(segments: list[Segment]) -> tuple[list[Segment], int]:
                     best = r
         return best
 
+    def _contained_in_old(joined_new: str, start_s: float) -> bool:
+        """碎片兜底通道:新段几乎整体包含在旧候选里(且不长于它)——VAD 把句子
+        切得更碎时,整段 ratio 不够但包含度够。「新段更长」不适用:新长句偶然
+        含旧短句是真内容,不能吞(方向门)。"""
+        if not ref or start_s - ref[-1].end_s > REPLAY_WINDOW_S:
+            return False
+        if len(joined_new) < REPLAY_MIN_NEW_CHARS:
+            return False
+        recent = [_norm(s.text) for s in ref[-REPLAY_LOOKBACK:]]
+        for i in range(len(recent) - 1, -1, -1):
+            acc = ""
+            for w in range(1, REPLAY_JOIN_MAX + 1):
+                if i + w > len(recent):
+                    break
+                acc = acc + recent[i + w - 1]
+                if len(joined_new) > len(acc):
+                    continue
+                matched = sum(b.size for b in SequenceMatcher(None, joined_new, acc).get_matching_blocks())
+                if matched / len(joined_new) >= REPLAY_CONTAINMENT:
+                    return True
+        return False
+
+    def _fold_suffix(k: int) -> None:
+        nonlocal n_folded, run, run_start, run_end
+        n_folded += k
+        if run == 0:
+            run_start = pending[len(pending) - k].start_s
+        run += k
+        run_end = pending[-1].end_s
+        del pending[len(pending) - k :]
+
     def _classify_pending() -> None:
         nonlocal n_folded, run, run_start, run_end
         while pending:
-            # 新侧取「最近 1~3 段」后缀窗、旧侧 1~3 连段拼接,各算相似度取最优:
+            # 主通道:新侧取「最近 1~3 段」后缀窗、旧侧 1~3 连段拼接,各算相似度取最优。
             # 判定锚在最新内容上,缓存头里等着的上一轮尾段不会被新窗连坐折叠
             best_k, best_r = 0, 0.0
             for k in range(1, min(REPLAY_JOIN_MAX, len(pending)) + 1):
@@ -113,12 +163,13 @@ def collapse_replays(segments: list[Segment]) -> tuple[list[Segment], int]:
                 if r > best_r:
                     best_k, best_r = k, r
             if best_k and best_r >= REPLAY_SIMILARITY:
-                n_folded += best_k
-                if run == 0:
-                    run_start = pending[len(pending) - best_k].start_s
-                run += best_k
-                run_end = pending[-1].end_s
-                del pending[len(pending) - best_k :]
+                _fold_suffix(best_k)
+                continue
+            # 碎片兜底通道:主通道无窗可折时,单段几乎整体包含在旧内容里也算重复。
+            # 不与主通道竞争择优(会拆散本可成立的跨段对齐),只在主通道失败后兜底
+            tail = _norm(pending[-1].text)
+            if tail and _contained_in_old(tail, pending[-1].start_s):
+                _fold_suffix(1)
                 continue
             if len(pending) >= REPLAY_BUFFER:
                 _keep(pending.pop(0))  # 攒满仍判不了:放行最老一段,其余继续等窗口

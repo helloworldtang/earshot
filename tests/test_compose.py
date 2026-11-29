@@ -239,6 +239,27 @@ def test_collapse_replays_gap_beyond_window_not_folded() -> None:
     assert len(out) == 2
 
 
+def test_collapse_replays_fragment_of_old_sentence_folds() -> None:
+    """质量点(20261129 二轮实录回归):VAD 把句子切得更碎,新段是旧句碎片
+    (整段包含、但 ratio 不够)也折叠——碎片通道。"""
+    out, n = collapse_replays(
+        _replay_segs(["第二个段位，白银段位。", "白银段位。"])
+    )
+    assert n == 1  # 碎片「白银段位。」折叠
+    assert [s.text for s in out][0] == "第二个段位，白银段位。"
+
+
+def test_collapse_replays_new_long_sentence_holding_old_phrase_kept() -> None:
+    """质量点:新长句偶然包含旧短句是真内容,不能吞——「新比旧长」不做包含折叠。"""
+    texts = [
+        "第二个段位，白银段位。",
+        "第二个段位白银段位讲完我们接着讲第三个段位的黄金段位特征。",
+    ]
+    out, n = collapse_replays(_replay_segs(texts))
+    assert n == 0  # 包含度通道有方向门:新段更长不折叠
+    assert len(out) == 2
+
+
 def test_collapse_replays_empty_and_single_passthrough() -> None:
     """质量点:空输入与单段输入原样返回,零折叠。"""
     assert collapse_replays([]) == ([], 0)
