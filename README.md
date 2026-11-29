@@ -164,6 +164,7 @@ uv tool install "earshot-cli @ https://github.com/helloworldtang/earshot/archive
 
 ```bash
 # 旁听模式:开录 → 听(粗稿即时滚动,停顿处终稿纠错定格) → Ctrl-C 完成 → 预览确认 → 投递
+# 重听/循环播放的重复内容自动折叠(首遍保留,留痕标记);要原样投递在确认行按 [k]
 earshot listen
 earshot listen --note "B站·xxx第3期"
 
