@@ -82,6 +82,7 @@ def _mock_client(poll_codes: list[int], with_cookies: bool) -> httpx.Client:
             data: dict[str, Any] = {
                 "code": 0,
                 "url": "https://passport.bilibili.com/x?SESSDATA=a%2Cb&DedeUserID=1",
+                "refresh_token": "rt_seed",
             }
             return httpx.Response(200, headers=headers, json={"code": 0, "data": data})
         return httpx.Response(200, json={"code": 0, "data": {"code": code, "message": "pending"}})
@@ -122,3 +123,114 @@ def test_run_login_falls_back_to_url_cookies(tmp_path: Path) -> None:
 def test_run_login_expired_raises(tmp_path: Path) -> None:
     with pytest.raises(QRLoginError, match="过期"):
         run_login(tmp_path, sleep=lambda _s: None, client=_mock_client([86101, 86038], with_cookies=False))
+
+
+# ---------- 登录态滚动续期(cookie refresh) ----------
+
+
+def test_correspond_path_shape() -> None:
+    import time as _time
+
+    from earshot.qrlogin import _correspond_path
+
+    cp = _correspond_path(int(_time.time() * 1000))
+    assert len(cp) == 256 and all(c in "0123456789abcdef" for c in cp)  # 1024-bit RSA → 128 字节 → 256 hex
+    assert cp != _correspond_path(int(_time.time() * 1000))  # OAEP 随机填充,非确定性
+
+
+def test_cookie_pairs_roundtrip(tmp_path: Path) -> None:
+    from earshot.qrlogin import _cookie_pairs
+
+    path = tmp_path / "c.txt"
+    write_netscape(path, _parse_set_cookie(SET_COOKIES))
+    pairs = _cookie_pairs(path)
+    assert pairs["SESSDATA"] == "abc%2Cdef" and pairs["bili_jct"] == "token123"
+
+
+def test_run_login_persists_refresh_token(tmp_path: Path) -> None:
+    import json
+
+    run_login(tmp_path, sleep=lambda _s: None, client=_mock_client([0], with_cookies=True))
+    meta = json.loads((tmp_path / "cookies-bilibili.meta.json").read_text(encoding="utf-8"))
+    assert meta["refresh_token"] == "rt_seed"  # 滚动续期的种子凭证已落 sidecar
+
+
+def _refresh_client(captured: dict[str, object]) -> httpx.Client:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/x/passport-login/web/cookie/info":
+            return httpx.Response(200, json={"code": 0, "data": {"refresh": True, "timestamp": 1684466082562}})
+        if path.startswith("/correspond/1/"):
+            captured["cp_len"] = len(path.rsplit("/", 1)[-1])
+            return httpx.Response(200, text='<html><div id="1-name">csrf123</div></html>')
+        if path == "/x/passport-login/web/cookie/refresh":
+            captured["refresh_form"] = request.read().decode()
+            headers = [
+                (
+                    "set-cookie",
+                    "SESSDATA=new%2Csess; Path=/; Domain=.bilibili.com; Expires=Wed, 20 Jan 2027 08:00:00 GMT",
+                ),
+                ("set-cookie", "bili_jct=newjct; Path=/; Domain=.bilibili.com"),
+            ]
+            return httpx.Response(
+                200, headers=headers, json={"code": 0, "data": {"status": 0, "refresh_token": "rt_new"}}
+            )
+        if path == "/x/passport-login/web/confirm/refresh":
+            captured["confirm_form"] = request.read().decode()
+            return httpx.Response(200, json={"code": 0})
+        return httpx.Response(404)
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def _seed_login_state(tmp_path: Path) -> None:
+    from earshot.qrlogin import _save_refresh_token
+
+    write_netscape(cookie_path(tmp_path), _parse_set_cookie(SET_COOKIES))
+    _save_refresh_token(tmp_path, "rt_old")
+
+
+def test_refresh_dance_rotates_credentials(tmp_path: Path) -> None:
+    import urllib.parse
+
+    from earshot.qrlogin import _cookie_pairs, _load_refresh_token, refresh_cookie_file
+
+    _seed_login_state(tmp_path)
+    captured: dict[str, object] = {}
+    ok = refresh_cookie_file(tmp_path, print_fn=lambda *a, **k: None, client=_refresh_client(captured))
+    assert ok
+    assert _cookie_pairs(cookie_path(tmp_path))["SESSDATA"] == "new%2Csess"  # 新 cookie 已落盘
+    assert _load_refresh_token(tmp_path) == "rt_new"  # 种子凭证已换新
+    refresh_form = urllib.parse.parse_qs(str(captured["refresh_form"]))
+    assert refresh_form["refresh_csrf"] == ["csrf123"] and refresh_form["source"] == ["main_web"]
+    assert refresh_form["refresh_token"] == ["rt_old"]  # 刷新用旧 token
+    confirm_form = urllib.parse.parse_qs(str(captured["confirm_form"]))
+    assert confirm_form["csrf"] == ["newjct"] and confirm_form["refresh_token"] == ["rt_old"]  # 确认兑换:新csrf+旧token
+    assert captured["cp_len"] == 256
+
+
+def test_refresh_noop_when_healthy(tmp_path: Path) -> None:
+    from earshot.qrlogin import refresh_cookie_file
+
+    _seed_login_state(tmp_path)
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, json={"code": 0, "data": {"refresh": False, "timestamp": 1}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert refresh_cookie_file(tmp_path, print_fn=lambda *a, **k: None, client=client)
+    assert calls["n"] == 1  # 健康未临期:只发一次检查请求
+
+
+def test_refresh_fail_open_offline(tmp_path: Path) -> None:
+    from earshot.qrlogin import refresh_cookie_file
+
+    _seed_login_state(tmp_path)
+
+    def raiser(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    client = httpx.Client(transport=httpx.MockTransport(raiser))
+    assert not refresh_cookie_file(tmp_path, print_fn=lambda *a, **k: None, client=client)  # 离线静默返回 False

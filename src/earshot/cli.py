@@ -33,7 +33,7 @@ from earshot.extract import ExtractError, ffmpeg_available, to_wav16k, wav_durat
 from earshot.hardsub import FrameOcr, HardsubError, download_video, extract_hardsub, is_url, make_rapidocr_engine
 from earshot.live import LiveSession
 from earshot.models import ensure_models
-from earshot.qrlogin import QRLoginError, cookie_path, run_login
+from earshot.qrlogin import QRLoginError, cookie_path, refresh_cookie_file, run_login
 from earshot.subtitle import SubtitleError, fetch_video_note
 from earshot.transcribe import DEFAULT_LANG, SENSE_VOICE_LANGS, LocalTranscriber, Segment, TranscribeError
 from earshot.transcribe_cloud import CloudTranscribeError, transcribe_cloud
@@ -530,6 +530,7 @@ def _resolve_login(raw: str | None, settings: Settings) -> tuple[str | None, Pat
         return cookies, None
     own = cookie_path(settings.home)
     if own.is_file():
+        refresh_cookie_file(settings.home)  # 临期滚动续期;fail-open,离线不阻塞
         print(f"→ 字幕登录态:earshot 扫码登录({own.name};失效重扫 earshot bililogin)")
         return None, own
     remembered = load_state(settings.home).get("cookies_browser")

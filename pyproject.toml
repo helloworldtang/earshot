@@ -36,6 +36,8 @@ dependencies = [
     "yt-dlp>=2025.1",
     # bililogin 命令:终端二维码渲染(print_ascii 纯 Python,无需 PIL)
     "qrcode>=7.4",
+    # bililogin 登录态滚动续期:CorrespondPath 的 RSA-OAEP 加密
+    "cryptography>=41",
 ]
 
 [project.optional-dependencies]

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import http.cookies
+import re
 import time
 from collections.abc import Callable
 from email.utils import parsedate_to_datetime
@@ -21,9 +22,21 @@ from earshot import ua_headers
 PASSPORT_BASE = "https://passport.bilibili.com"
 GENERATE_PATH = "/x/passport-login/web/qrcode/generate"
 POLL_PATH = "/x/passport-login/web/qrcode/poll"
+COOKIE_INFO_PATH = "/x/passport-login/web/cookie/info"  # 检查是否该刷新
+COOKIE_REFRESH_PATH = "/x/passport-login/web/cookie/refresh"  # 刷新(滚动续期)
+COOKIE_CONFIRM_PATH = "/x/passport-login/web/confirm/refresh"  # 确认兑换(旧 refresh_token 失效)
+CORRESPOND_URL = "https://www.bilibili.com/correspond/1/"  # 拼 correspondPath
 COOKIE_FILENAME = "cookies-bilibili.txt"
+COOKIE_META_FILENAME = "cookies-bilibili.meta.json"  # refresh_token sidecar(滚动续期用)
 POLL_INTERVAL_S = 2.0
 QR_TTL_S = 180.0  # B站二维码有效期约 3 分钟
+
+# CorrespondPath 用的固定 RSA 公钥(JWK),社区逆向自官方 wasm,见 bilibili-API-collect cookie_refresh.md
+# base64url 串不能断行,豁免行长限制
+_RSA_JWK_N = (  # noqa: E501
+    "y4HdjgJHBlbaBN04VERG4qNBIFHP6a3GozCl75AihQloSWCXC5HDNgyinEnhaQ_4-gaMud_GF50elYXLlCToR9se9Z8z433U3KjM-3Yx7ptKkmQNAMggQwAVKgq3zYAoidNEWuxpkY_mAitTSRLnsJW-NCTa0bqBFF6Wm1MxgfE"
+)
+_RSA_JWK_E = "AQAB"
 
 # poll code → 用户可读状态(文档化的四个之外视为继续等)
 _POLL_STATUS = {
@@ -42,6 +55,40 @@ class QRLoginError(RuntimeError):
 def cookie_path(home: Path) -> Path:
     """登录态 cookie 文件落点(``~/.earshot/cookies-bilibili.txt``)。"""
     return home / COOKIE_FILENAME
+
+
+def _meta_path(home: Path) -> Path:
+    """refresh_token sidecar 落点(Netscape 文件装不下这个非 cookie 凭证)。"""
+    return home / COOKIE_META_FILENAME
+
+
+def _save_refresh_token(home: Path, token: str) -> None:
+    import json  # noqa: PLC0415
+
+    _meta_path(home).write_text(json.dumps({"refresh_token": token}) + "\n", encoding="utf-8")
+
+
+def _load_refresh_token(home: Path) -> str:
+    import json  # noqa: PLC0415
+
+    try:
+        data = json.loads(_meta_path(home).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    token = data.get("refresh_token") if isinstance(data, dict) else None
+    return token if isinstance(token, str) else ""
+
+
+def _cookie_pairs(path: Path) -> dict[str, str]:
+    """读回 Netscape cookie 文件为 name→value(SESSDATA/bili_jct 取用)。"""
+    pairs: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) == 7:
+            pairs[parts[5]] = parts[6]
+    return pairs
 
 
 def poll_status(code: int) -> str:
@@ -178,6 +225,9 @@ def run_login(
             path = cookie_path(home)
             write_netscape(path, cookies)
             validate_cookie_file(path)
+            rt = str(data.get("refresh_token") or "")
+            if rt:  # 滚动续期的种子凭证,丢了就只能重扫
+                _save_refresh_token(home, rt)
             print("\r\033[K  ✓ 扫码成功", flush=True)
             return path
         status = poll_status(code)
@@ -192,3 +242,94 @@ def run_login(
     print()
     msg = "等待超时,重跑 earshot bililogin 重试"
     raise QRLoginError(msg)
+
+
+def _correspond_path(ts_ms: int) -> str:
+    """CorrespondPath:RSA-OAEP(SHA-256) 加密 refresh_<毫秒时间戳>,小写 base16。
+
+    算法逆向自官方 wasm(社区维护的 bilibili-API-collect cookie_refresh.md),
+    公钥为 B站 固定 JWK。
+    """
+    import base64  # noqa: PLC0415
+
+    from cryptography.hazmat.primitives import hashes  # noqa: PLC0415
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa  # noqa: PLC0415
+
+    pad = "=" * (-len(_RSA_JWK_N) % 4)
+    n = int.from_bytes(base64.urlsafe_b64decode(_RSA_JWK_N + pad), "big")
+    e = int.from_bytes(base64.urlsafe_b64decode(_RSA_JWK_E + "=" * (-len(_RSA_JWK_E) % 4)), "big")
+    pub = rsa.RSAPublicNumbers(e, n).public_key()
+    encrypted = pub.encrypt(
+        f"refresh_{ts_ms}".encode(),
+        padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+    )
+    return encrypted.hex()
+
+
+def refresh_cookie_file(
+    home: Path,
+    print_fn: Callable[..., None] = print,
+    client: httpx.Client | None = None,
+) -> bool:
+    """登录态滚动续期(SESSDATA 有效期约 30 天,官方刷新接口可无限滚动)。
+
+    只在 B站 说该刷(refresh=true,临近过期)时才走完整兑换流:correspondPath →
+    refresh_csrf → 刷新 → 确认。返回 True = cookie 文件当前健康(健康或刚续期),
+    False = 缺凭证/流程失败(调用方沿用现状,重扫由指引兜底)。全程 fail-open:
+    网络异常静默吞掉,不阻塞主任务。
+    """
+    path = cookie_path(home)
+    if not path.is_file():
+        return False
+    pairs = _cookie_pairs(path)
+    sessdata, bili_jct = pairs.get("SESSDATA"), pairs.get("bili_jct")
+    refresh_token = _load_refresh_token(home)
+    if not (sessdata and bili_jct and refresh_token):
+        return False
+    own_client = client or httpx.Client(headers=ua_headers(), timeout=8.0)
+    auth = {"SESSDATA": sessdata, "bili_jct": bili_jct}
+    try:
+        check = own_client.get(PASSPORT_BASE + COOKIE_INFO_PATH, params={"csrf": bili_jct}, cookies=auth).json()
+        if check.get("code") != 0:
+            return False
+        info = check.get("data") or {}
+        if not info.get("refresh"):
+            return True  # 健康且未临期,不用动
+        cp = _correspond_path(int(info.get("timestamp") or 0))
+        html = own_client.get(CORRESPOND_URL + cp, cookies=auth).text
+        m = re.search(r'id="1-name">([^<]+)', html)
+        if not m:
+            return False
+        refresh_csrf = m.group(1).strip()
+        r2 = own_client.post(
+            PASSPORT_BASE + COOKIE_REFRESH_PATH,
+            data={
+                "csrf": bili_jct,
+                "refresh_csrf": refresh_csrf,
+                "source": "main_web",
+                "refresh_token": refresh_token,
+            },
+            cookies=auth,
+        )
+        body = r2.json()
+        if body.get("code") != 0:
+            print_fn(f"⚠ 登录态续期失败({body.get('message')}),沿用现有 cookie(失效时重扫 earshot bililogin)")
+            return False
+        new_cookies = _parse_set_cookie(r2.headers.get_list("set-cookie"))
+        if not new_cookies:
+            return False
+        write_netscape(path, new_cookies)
+        validate_cookie_file(path)
+        new_rt = str((body.get("data") or {}).get("refresh_token") or "")
+        if new_rt:
+            _save_refresh_token(home, new_rt)
+        new_pairs = {c["name"]: c["value"] for c in new_cookies}
+        own_client.post(  # 确认兑换:旧 refresh_token 失效;失败不影响新 cookie 已生效
+            PASSPORT_BASE + COOKIE_CONFIRM_PATH,
+            data={"csrf": new_pairs.get("bili_jct", ""), "refresh_token": refresh_token},
+            cookies=new_pairs,
+        )
+        print_fn("→ 登录态已滚动续期")
+        return True
+    except Exception:  # noqa: BLE001 网络离线/风控:fail-open,不阻塞主任务
+        return False
