@@ -9,6 +9,7 @@ Cookies 文件枚举都被拒。系统不允许程序给自己授权(SIP 保护 
 
 from __future__ import annotations
 
+import select
 import subprocess
 import sys
 import time
@@ -65,10 +66,7 @@ def _listable(d: Path) -> bool:
 
 def _pop_dialog(app: str) -> str:
     """原生弹框三选(osascript);Esc/关闭按跳过处理。"""
-    msg = (
-        f"读取浏览器登录态需要给「{app}」开启完全磁盘访问权限。"
-        "推荐扫码登录:免系统权限,手机 B站 App 扫一下即可。"
-    )
+    msg = f"读取浏览器登录态需要给「{app}」开启完全磁盘访问权限。推荐扫码登录:免系统权限,手机 B站 App 扫一下即可。"
     buttons = '", "'.join(_DIALOG_BUTTONS)
     script = f'display dialog "{msg}" with title "earshot" buttons {{"{buttons}"}} default button 1 with icon caution'
     r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False)
@@ -82,21 +80,46 @@ def wait_for_grant(
     browser: str,
     print_fn: Callable[..., None] = print,
     sleep: Callable[[float], None] = time.sleep,
+    home: Path | None = None,
 ) -> bool:
-    """轮询等待用户打开开关;授权即时生效时自动返回 True,超时 False。
+    """等用户在设置面板打开开关。返回 True=授权已生效,False=超时仍读不到。
 
-    FDA 开关多数情况下对运行中的进程即时生效;超时通常是开关没开,或需要
-    完全退出重开终端(个别版本授权对旧进程不刷新)。
+    两条腿走路:①周期轮询——部分系统版本授权对运行中进程即时生效,能自动续;
+    ②交互终端监听回车——用户回车立即重查;查不到时明说「本进程读不到,
+    需完全退出重开终端」(实测 macOS 27.2.1 上授权对已运行进程不刷新,
+    重开是唯一出路,不能让用户对着倒计时干等)。
     """
     if not browser_data_dirs(browser):
         return False  # 未知浏览器无法探测,不空等
+    interactive = sys.stdin.isatty()
     waited = 0.0
+    restart_hinted = False
     while waited < GRANT_WAIT_S:
-        if browser_granted(browser):
+        if browser_granted(browser, home):
             print_fn("\r\033[K  ✓ 授权生效", flush=True)
             return True
-        print_fn(f"\r→ 等待授权…(在系统设置打开开关后自动继续,{int(GRANT_WAIT_S - waited)}s)", end="", flush=True)
-        sleep(GRANT_POLL_S)
+        remaining = int(GRANT_WAIT_S - waited)
+        print_fn(f"\r→ 等待授权…({remaining}s,回车=立即重查;若开完开关仍倒计时,需重开终端)", end="", flush=True)
+        if interactive:
+            try:
+                readable, _, _ = select.select([sys.stdin], [], [], GRANT_POLL_S)
+            except (OSError, ValueError, TypeError):
+                readable = None  # 特殊 stdin(无 fileno)不可 select,退化为纯轮询
+            if readable:
+                sys.stdin.readline()  # 吃掉回车行
+                if browser_granted(browser, home):
+                    print_fn("\r\033[K  ✓ 授权生效", flush=True)
+                    return True
+                if not restart_hinted:
+                    print_fn(
+                        "\r\033[K  ⚠ 本进程仍读不到:macOS 对已运行的终端不刷新授权——"
+                        f"完全退出重开 {terminal_app_name()}(Cmd-Q)后重跑同一条命令即可通过;"
+                        "或改扫码登录(免权限,弹框第一项 / earshot bililogin)",
+                        flush=True,
+                    )
+                    restart_hinted = True
+        else:
+            sleep(GRANT_POLL_S)
         waited += GRANT_POLL_S
     print_fn("\r\033[K", end="", flush=True)
     return False

@@ -14,6 +14,7 @@ from earshot.fda import (
     browser_data_dirs,
     browser_granted,
     resolve_denied_login,
+    wait_for_grant,
 )
 
 
@@ -52,8 +53,11 @@ def test_pop_dialog_parses_button(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _pop_dialog("iTerm") == CHOICE_SKIP  # Esc/关闭 → 跳过
 
 
-def _fake_tty(monkeypatch: pytest.MonkeyPatch, tty: bool) -> None:
-    monkeypatch.setattr(sys, "stdin", type("FakeTty", (), {"isatty": lambda self: tty})())
+def _fake_tty(monkeypatch: pytest.MonkeyPatch, tty: bool, readline: str | None = None) -> None:
+    members: dict[str, object] = {"isatty": lambda self: tty}
+    if readline is not None:
+        members["readline"] = lambda self: readline
+    monkeypatch.setattr(sys, "stdin", type("FakeTty", (), members)())
 
 
 def _settings(home: Path) -> Settings:
@@ -65,9 +69,7 @@ def test_resolve_denied_login_non_interactive_skips(monkeypatch: pytest.MonkeyPa
     assert resolve_denied_login("chrome") == (None, None)  # 非交互不弹框,直接匿名
 
 
-def test_resolve_denied_login_scan_writes_own_cookie_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_resolve_denied_login_scan_writes_own_cookie_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import earshot.fda as fda
 
     _fake_tty(monkeypatch, True)
@@ -78,9 +80,7 @@ def test_resolve_denied_login_scan_writes_own_cookie_file(
     assert resolve_denied_login("chrome") == (None, cookie_file)  # 扫码 → 自有文件
 
 
-def test_resolve_denied_login_settings_grant_reuses_browser(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_resolve_denied_login_settings_grant_reuses_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import earshot.fda as fda
 
     _fake_tty(monkeypatch, True)
@@ -107,3 +107,52 @@ def test_resolve_denied_login_settings_timeout_falls_back_anonymous(
     monkeypatch.setattr(fda, "wait_for_grant", lambda *_a, **_k: False)
     monkeypatch.setattr("subprocess.run", lambda *_a, **_k: type("R", (), {"stdout": ""})())
     assert resolve_denied_login("chrome") == (None, None)  # 超时 → 匿名(指引已打印)
+
+
+# ---------- wait_for_grant:轮询 + 回车立即重查 ----------
+
+
+def _locked_chrome(tmp_path: Path) -> Path:
+    d = tmp_path / "Library" / "Application Support" / "Google" / "Chrome"
+    d.mkdir(parents=True)
+    d.chmod(0o000)
+    return d
+
+
+def test_wait_for_grant_immediate(tmp_path: Path) -> None:
+    from earshot.fda import wait_for_grant
+
+    d = tmp_path / "Library" / "Application Support" / "Google" / "Chrome"
+    d.mkdir(parents=True)
+    assert wait_for_grant("chrome", home=tmp_path)  # 已可枚举,直接通过
+
+
+def test_wait_for_grant_enter_denied_hints_restart(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    locked = _locked_chrome(tmp_path)
+    _fake_tty(monkeypatch, True, readline="\n")  # 用户连按回车
+    monkeypatch.setattr("select.select", lambda *_a, **_k: ([sys.stdin], [], []))
+    try:
+        ok = wait_for_grant("chrome", home=tmp_path)
+    finally:
+        locked.chmod(0o755)
+    out = capsys.readouterr().out
+    assert not ok  # 授权对已运行进程不生效时,轮询到超时
+    assert out.count("完全退出重开") == 1  # 重开指引只提示一次,不刷屏
+
+
+def test_wait_for_grant_enter_recheck_granted(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import earshot.fda as fda
+
+    _fake_tty(monkeypatch, True, readline="\n")
+    states = iter([False, True])  # 首查未生效,回车重查时生效
+    monkeypatch.setattr(fda, "browser_granted", lambda _b, home=None: next(states))
+    assert wait_for_grant("chrome", home=tmp_path)
+    assert "授权生效" in capsys.readouterr().out
