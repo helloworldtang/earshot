@@ -163,20 +163,18 @@ def _settings_home(home: Path) -> Settings:
     )
 
 
-def test_resolve_login_asks_once_then_remembers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """交互问一次后落盘记忆:第二次起不再问,静默沿用上次选择。"""
+def test_resolve_login_no_preflight_prompt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """不做预飞提问:什么都没有就匿名,登录态要用时才要(video 当场出二维码)。"""
     settings = _settings_home(tmp_path)
     monkeypatch.setattr(cli, "_interactive", lambda: True)
-    monkeypatch.setattr(cli, "_prompt", lambda *a, **k: "safari")
-    assert cli._resolve_login(None, settings) == ("safari", None)
     prompts: list[object] = []
 
-    def _record_prompt(*a: object, **_k: object) -> str:
+    def _record(*a: object, **_k: object) -> str:
         prompts.append(a)
-        return "chrome"
+        return "x"
 
-    monkeypatch.setattr(cli, "_prompt", _record_prompt)
-    assert cli._resolve_login(None, settings) == ("safari", None)  # 记忆生效
+    monkeypatch.setattr(cli, "_prompt", _record)
+    assert cli._resolve_login(None, settings) == (None, None)
     assert not prompts
 
 
@@ -200,3 +198,68 @@ def test_resolve_login_own_cookie_file_beats_remembered_browser(tmp_path: Path) 
     save_state(settings.home, cookies_browser="chrome")
     cookie_path(settings.home).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
     assert cli._resolve_login(None, settings) == (None, cookie_path(settings.home))
+
+
+def test_video_offers_inline_qr_login(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys) -> None:  # type: ignore[no-untyped-def]
+    """主流结构:字幕缺登录态时当场出二维码,扫码后自动重试,不用预飞登录命令。"""
+    from earshot.subtitle import SubtitleError, VideoMeta
+
+    meta = VideoMeta(
+        title="t", uploader="u", duration_s=1.0, url="https://www.bilibili.com/video/BVx", subtitle_lang="ai-zh"
+    )
+    calls: list[tuple[str, object, object]] = []
+
+    def fake_fetch(url: str, browser: str | None, file: object) -> tuple[VideoMeta, list[Segment]]:
+        calls.append((url, browser, file))
+        if file is None:
+            raise SubtitleError("无可用中文字幕。")
+        return meta, [Segment(0.0, 1.0, "内容")]
+
+    monkeypatch.setattr(cli, "fetch_video_note", fake_fetch)
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    prompt_texts: list[object] = []
+
+    def fake_prompt(*a: object, **_k: object) -> str:
+        prompt_texts.append(a)
+        return ""
+
+    monkeypatch.setattr(cli, "_prompt", fake_prompt)
+    qr_file = tmp_path / "qr-login.txt"
+
+    def fake_run_login(home: Path) -> Path:
+        qr_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")  # 扫码成功才落文件
+        return qr_file
+
+    monkeypatch.setattr(cli, "run_login", fake_run_login)
+    monkeypatch.setattr(cli, "_do_deliver", lambda *a, **k: cli.EXIT_OK)
+    args = cli.build_parser().parse_args(["video", "https://www.bilibili.com/video/BVx", "-y", "--out", str(tmp_path)])
+    rc = cli.cmd_video(args, _settings_home(tmp_path))
+    out = capsys.readouterr().out
+    assert rc == cli.EXIT_OK
+    assert len(calls) == 2 and calls[1][2] == qr_file  # 匿名失败 → 扫码 → 带文件重试
+    assert any("扫码" in str(a) for a in prompt_texts)  # 当场出二维码的提问出现
+    assert "无可用中文字幕" in out
+
+
+def test_video_no_qr_offer_for_non_bilibili(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys) -> None:  # type: ignore[no-untyped-def]
+    from earshot.subtitle import SubtitleError, VideoMeta
+
+    calls: list[object] = []
+
+    def fake_fetch(url: str, browser: str | None, file: object) -> tuple[VideoMeta, list[Segment]]:
+        calls.append(url)
+        raise SubtitleError("yt-dlp 提取失败: Unsupported URL")
+
+    monkeypatch.setattr(cli, "fetch_video_note", fake_fetch)
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    prompts: list[object] = []
+
+    def _record(*a: object, **_k: object) -> str:
+        prompts.append(a)
+        return ""
+
+    monkeypatch.setattr(cli, "_prompt", _record)
+    args = cli.build_parser().parse_args(["video", "https://example.com/v", "-y"])
+    rc = cli.cmd_video(args, _settings_home(tmp_path))
+    assert rc == cli.EXIT_FAIL
+    assert len(calls) == 1 and not prompts  # 非 B站链接不弹扫码

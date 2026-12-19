@@ -518,10 +518,10 @@ def _short_url(url: str, max_len: int = 60) -> str:
 
 
 def _resolve_login(raw: str | None, settings: Settings) -> tuple[str | None, Path | None]:
-    """字幕登录态解析:显式旗标 > earshot 扫码登录(自有 cookie 文件)> 上次记的浏览器 > 交互问。
+    """字幕登录态解析:显式旗标 > earshot 扫码登录(自有 cookie 文件)> 上次记的浏览器 > 匿名。
 
-    扫码登录排在前:自持文件不碰浏览器数据目录,不受 macOS TCC 拦截;
-    浏览器路线在 macOS 新版要「完全磁盘访问权限」,普通用户不可操作。
+    扫码登录排在前:自持文件不碰浏览器数据目录,不受 macOS TCC 拦截。
+    不做预飞提问——登录态要用时才要(video 命令在字幕缺登录态时当场出二维码)。
     返回 (浏览器名或 None, cookie 文件或 None),两者至多一个生效。
     """
     if raw is not None:
@@ -533,18 +533,37 @@ def _resolve_login(raw: str | None, settings: Settings) -> tuple[str | None, Pat
         print(f"→ 字幕登录态:earshot 扫码登录({own.name};失效重扫 earshot bililogin)")
         return None, own
     remembered = load_state(settings.home).get("cookies_browser")
-    if remembered is not None:
-        print(f"→ 字幕登录态:{remembered or '匿名'}(上次的选择;免权限路线 earshot bililogin)")
-        return remembered or None, None
-    if _interactive():
-        ans = _prompt(
-            "字幕登录态(拉 AI 字幕用;推荐先 earshot bililogin 扫码;或输浏览器名,回车=chrome,输 n 匿名;记住,之后不再问)",
-            default="chrome",
-        )
-        cookies = None if ans.lower() in ("n", "none") else ans
-        save_state(settings.home, cookies_browser=cookies or "")
-        return cookies, None
+    if remembered:
+        print(f"→ 字幕登录态:{remembered}(上次的选择;免权限路线 earshot bililogin)")
+        return remembered, None
     return None, None
+
+
+def _qr_login_at_need(
+    err: SubtitleError,
+    url: str,
+    cookies_browser: str | None,
+    cookies_file: Path | None,
+    settings: Settings,
+) -> Path | None:
+    """字幕失败疑似缺 B站登录态时,当场出二维码扫码重试(交互终端限定)。
+
+    主流结构(gh/biliup/BBDown 同款):要登录的瞬间才要,扫完自动续,不让用户预飞登录命令。
+    返回重试用的 cookie 文件;放弃/不适用返回 None(调用方按原错误失败)。
+    """
+    if cookies_browser is not None or cookies_file is not None:
+        return None  # 已带登录态还拉不到,扫码救不了(登录失效重扫走 earshot bililogin)
+    if not (_interactive() and is_url(url) and ("bilibili.com" in url or "b23.tv" in url)):
+        return None
+    print(f"提示: {err}")
+    ans = _prompt("B站 AI 字幕需要登录态——现在出二维码扫码并重试?[回车=扫码/n=跳过]", default="y")
+    if ans.lower() in ("n", "no"):
+        return None
+    try:
+        return run_login(settings.home)
+    except QRLoginError as e:
+        print(f"✗ {e}")
+        return None
 
 
 def cmd_bililogin(args: argparse.Namespace, settings: Settings) -> int:
@@ -578,8 +597,16 @@ def cmd_video(args: argparse.Namespace, settings: Settings) -> int:
     try:
         meta, segments = fetch_video_note(url, cookies_browser, cookies_file)
     except SubtitleError as e:
-        print(f"✗ {e}")
-        return EXIT_FAIL
+        # 登录态要用时才要:当场出二维码扫码重试(交互 + B站链接 + 未带登录态才适用)
+        retry_file = _qr_login_at_need(e, url, cookies_browser, cookies_file, settings)
+        if retry_file is None:
+            print(f"✗ {e}")
+            return EXIT_FAIL
+        try:
+            meta, segments = fetch_video_note(url, None, retry_file)
+        except SubtitleError as e2:
+            print(f"✗ {e2}")
+            return EXIT_FAIL
     print(f"→ {meta.title}(UP:{meta.uploader},字幕:{meta.subtitle_lang},{len(segments)} 段)")
     if not segments:
         # 字幕轨 0 条是正确事实(硬字幕烧在画面里),别让用户在这里空手而归——接住最常见的走错路
