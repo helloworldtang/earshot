@@ -265,6 +265,6 @@ def test_download_video_cookie_db_unreadable_falls_back_to_anonymous(
 
 def test_download_video_cookie_error_and_anonymous_also_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _install_yt_dlp_stub(monkeypatch, anonymous_ok=False)
-    with pytest.raises(HardsubError, match="匿名重试"):
+    with pytest.raises(HardsubError, match="重试同样失败"):
         download_video("https://x/v", tmp_path, cookies_browser="chrome")
     assert not list(tmp_path.glob("ocr-*.part"))  # 两次尝试留下的 .part 半成品已清干净

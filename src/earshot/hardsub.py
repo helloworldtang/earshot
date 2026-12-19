@@ -19,8 +19,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from earshot.config import terminal_app_name
 from earshot.extract import ffmpeg_exe
+from earshot.fda import resolve_denied_login
 from earshot.transcribe import Segment
 
 DEFAULT_FPS = 1.0  # 抽帧采样率:字幕停留通常 ≥1s,1fps 够用
@@ -355,22 +355,29 @@ def download_video(
                 part.unlink(missing_ok=True)
             msg = f"视频下载失败: {e}"
             raise HardsubError(msg) from e
-        # 登录态读不到 ≠ 视频下不到:降级匿名重试,公开视频照样可下(同 subtitle 注释)
+        # 登录态读不到 ≠ 视频下不到:macOS 弹框分流(扫码/开权限/跳过),其余匿名重试
+        # (TCC 拦浏览器数据目录的机制见 fda 模块 docstring)
+        opts.pop("cookiesfrombrowser", None)
+        opts.pop("cookiefile", None)
+        next_browser, next_file = None, None
         if cookies_browser:
-            # macOS 对浏览器数据目录有隐私保护(TCC),见 subtitle.fetch_video_note 注释
-            print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截),改用匿名下载")
-            print(f"  → 免权限路线:earshot bililogin 扫码登录;或给{terminal_app_name()}开完全磁盘访问权限后重开")
+            print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截)")
+            next_browser, next_file = resolve_denied_login(cookies_browser)
         else:
             name = cookies_file.name if cookies_file else ""
             print(f"⚠ 登录态 cookie 文件({name})读取失败,改用匿名下载(失效重扫:earshot bililogin)")
-        opts.pop("cookiesfrombrowser", None)
-        opts.pop("cookiefile", None)
+        if next_browser:
+            opts["cookiesfrombrowser"] = next_browser
+        elif next_file:
+            opts["cookiefile"] = str(next_file)
+        else:
+            print("→ 改用匿名下载(公开视频仍可下;AI 字幕免权限路线:earshot bililogin)")
         try:
             info = yt_dlp.YoutubeDL(opts).extract_info(url, download=True)
         except Exception as retry_err:
             for part in dst_dir.glob(f"ocr-{ts}.*"):  # 两次尝试的 .part 半成品一并清掉
                 part.unlink(missing_ok=True)
-            msg = f"视频下载失败(匿名重试同样失败): {retry_err}"
+            msg = f"视频下载失败(重试同样失败): {retry_err}"
             raise HardsubError(msg) from retry_err
     if not info:
         msg = "yt-dlp 未返回视频信息"

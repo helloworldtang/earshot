@@ -99,19 +99,25 @@ def _install_yt_dlp_stub(
     monkeypatch: pytest.MonkeyPatch,
     anonymous_ok: bool = True,
     cookie_error: bool = True,
+    cookie_fail_times: int | None = None,
 ) -> list[dict[str, Any]]:
-    """替身 yt_dlp 模块:带登录态按 cookie_error 报错,匿名按 anonymous_ok 决定成败;返回调用快照。"""
+    """替身 yt_dlp 模块:带登录态按 cookie_error 报错(可限次数),匿名按 anonymous_ok 决定成败。"""
     calls: list[dict[str, Any]] = []
+    cookie_fail_count = 0
 
     class _StubYDL:
         def __init__(self, opts: dict[str, Any]) -> None:
             self.opts = opts
 
         def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            nonlocal cookie_fail_count
             calls.append(dict(self.opts))
             if "cookiesfrombrowser" in self.opts or "cookiefile" in self.opts:
-                if cookie_error:
+                if cookie_error and (cookie_fail_times is None or cookie_fail_count < cookie_fail_times):
+                    cookie_fail_count += 1
                     raise RuntimeError('ERROR: could not find chrome cookies database in "/x"')
+                if cookie_error:
+                    return dict(_VIDEO_INFO)  # 限次耗尽 = 授权已生效,放行
                 raise RuntimeError("Unsupported URL")
             if not anonymous_ok:
                 raise RuntimeError("network unreachable")
@@ -133,12 +139,12 @@ def test_fetch_cookie_db_unreadable_falls_back_to_anonymous(
     assert len(calls) == 2
     assert "cookiesfrombrowser" in calls[0] and "cookiesfrombrowser" not in calls[1]
     out = capsys.readouterr().out
-    assert "匿名拉取" in out and "完全磁盘访问权限" in out
+    assert "匿名拉取" in out and "earshot bililogin" in out  # 非交互不弹框,指引指向免权限路线
 
 
 def test_fetch_cookie_error_and_anonymous_also_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_yt_dlp_stub(monkeypatch, anonymous_ok=False)
-    with pytest.raises(SubtitleError, match="匿名重试"):
+    with pytest.raises(SubtitleError, match="重试同样失败"):
         fetch_video_note("https://x/v", "chrome")
 
 
@@ -160,3 +166,13 @@ def test_fetch_cookie_file_used_then_falls_back(
     assert "cookiefile" in calls[0] and len(calls) == 2  # 文件读不到 → 匿名重试
     out = capsys.readouterr().out
     assert "earshot bililogin" in out  # 指引指向重扫,而非系统权限
+
+
+def test_fetch_denied_login_grant_retries_with_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """弹框授权生效后:重试继续带浏览器登录态,而不是降级匿名。"""
+    calls = _install_yt_dlp_stub(monkeypatch, cookie_fail_times=1)
+    monkeypatch.setattr("earshot.subtitle.resolve_denied_login", lambda _b: ("chrome", None))
+    meta, segments = fetch_video_note("https://x/v", "chrome")
+    assert [s.text for s in segments] == ["第一句", "第二句"]
+    assert len(calls) == 2
+    assert "cookiesfrombrowser" in calls[0] and "cookiesfrombrowser" in calls[1]

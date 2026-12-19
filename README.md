@@ -172,6 +172,7 @@ earshot listen --note "B站·xxx第3期"
 earshot video "https://www.bilibili.com/video/BVxxxx"
 # AI 字幕需要登录态时二维码当场弹出(手机 B站 App 扫一下),扫完自动续;登录态自持,只扫这一次
 # 也可提前扫码:earshot bililogin;--cookies-from-browser chrome 为可选路线(macOS 新版浏览器目录受系统隐私保护)
+# 浏览器路线被系统拦时会弹框三选:扫码登录(推荐)/直达系统设置开权限(授权生效自动续)/跳过匿名
 
 # 硬字幕视频 OCR 提取(字幕烧在画面里、无音轨;本地文件或链接均可,链接模式下载完即删不留全片)
 earshot ocr ./录屏.mp4

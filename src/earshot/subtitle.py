@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from earshot.config import terminal_app_name
+from earshot.fda import resolve_denied_login
 from earshot.transcribe import Segment
 
 # 人工字幕优先于 AI 字幕;同组内先列者优先
@@ -177,21 +177,28 @@ def fetch_video_note(
         if not _is_cookie_load_error(str(e)):
             msg = f"yt-dlp 提取失败: {e}"
             raise SubtitleError(msg) from e
-        # 登录态读不到 ≠ 视频拉不到:降级匿名重试,人工字幕仍可拉到。
+        # 登录态读不到 ≠ 视频拉不到:macOS 弹框分流(扫码/开权限/跳过),其余匿名重试。
+        # macOS 对浏览器数据目录有隐私保护(TCC),终端无「完全磁盘访问权限」时连
+        # Cookies 文件枚举都被拒,yt-dlp 误报 "could not find … cookies database"。
+        opts.pop("cookiesfrombrowser", None)
+        opts.pop("cookiefile", None)
+        next_browser, next_file = None, None
         if cookies_browser:
-            # macOS 对 Chrome 数据目录有隐私保护(TCC),终端无「完全磁盘访问权限」
-            # 时连 Cookies 文件枚举都被拒,yt-dlp 误报 "could not find … cookies database"。
-            print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截),改用匿名拉取")
-            print(f"  → 免权限路线:earshot bililogin 扫码登录;或给{terminal_app_name()}开完全磁盘访问权限后重开")
+            print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截)")
+            next_browser, next_file = resolve_denied_login(cookies_browser)
         else:
             name = cookies_file.name if cookies_file else ""
             print(f"⚠ 登录态 cookie 文件({name})读取失败,改用匿名拉取(失效重扫:earshot bililogin)")
-        opts.pop("cookiesfrombrowser", None)
-        opts.pop("cookiefile", None)
+        if next_browser:
+            opts["cookiesfrombrowser"] = next_browser
+        elif next_file:
+            opts["cookiefile"] = str(next_file)
+        else:
+            print("→ 改用匿名拉取(人工字幕仍可拉;AI 字幕免权限路线:earshot bililogin)")
         try:
             info = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
         except Exception as retry_err:
-            msg = f"yt-dlp 提取失败(匿名重试同样失败): {retry_err}"
+            msg = f"yt-dlp 提取失败(重试同样失败): {retry_err}"
             raise SubtitleError(msg) from retry_err
     if not info:
         msg = "yt-dlp 未返回视频信息"
