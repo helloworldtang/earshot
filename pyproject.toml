@@ -34,6 +34,8 @@ dependencies = [
     "soxr>=0.5",
     # video 命令:提取B站等平台的元信息与字幕轨(纯 Python,自包含)
     "yt-dlp>=2025.1",
+    # bililogin 命令:终端二维码渲染(print_ascii 纯 Python,无需 PIL)
+    "qrcode>=7.4",
 ]
 
 [project.optional-dependencies]

@@ -33,6 +33,7 @@ from earshot.extract import ExtractError, ffmpeg_available, to_wav16k, wav_durat
 from earshot.hardsub import FrameOcr, HardsubError, download_video, extract_hardsub, is_url, make_rapidocr_engine
 from earshot.live import LiveSession
 from earshot.models import ensure_models
+from earshot.qrlogin import QRLoginError, cookie_path, run_login
 from earshot.subtitle import SubtitleError, fetch_video_note
 from earshot.transcribe import DEFAULT_LANG, SENSE_VOICE_LANGS, LocalTranscriber, Segment, TranscribeError
 from earshot.transcribe_cloud import CloudTranscribeError, transcribe_cloud
@@ -164,6 +165,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_update = sub.add_parser("update", help="替换 API Key(新 key 从 exomind 管理端复制;获取凭据用 login)")
     p_update.add_argument("--api-key", default=None, help="新 API Key(不填则交互粘贴)")
+
+    sub.add_parser(
+        "bililogin",
+        help="B站扫码登录:二维码终端直出,cookie 落自有文件(免浏览器权限,AI 字幕用)",
+    )
 
     sub.add_parser("logout", help="清除本地凭据(保留服务器地址;exomind-cli/fireCut 共用该配置,会一并失效)")
 
@@ -511,26 +517,46 @@ def _short_url(url: str, max_len: int = 60) -> str:
     return base
 
 
-def _resolve_cookies(raw: str | None, settings: Settings) -> str | None:
-    """解析字幕登录态浏览器:显式旗标 > 上次的选择(落盘记忆)> 交互问一次。
+def _resolve_login(raw: str | None, settings: Settings) -> tuple[str | None, Path | None]:
+    """字幕登录态解析:显式旗标 > earshot 扫码登录(自有 cookie 文件)> 上次记的浏览器 > 交互问。
 
-    高频路径上「回车=chrome」是每回都付的税,问过一次就记住;显式旗标永远是
-    最新信号,顺带更新记忆(none/n 表示匿名)。
+    扫码登录排在前:自持文件不碰浏览器数据目录,不受 macOS TCC 拦截;
+    浏览器路线在 macOS 新版要「完全磁盘访问权限」,普通用户不可操作。
+    返回 (浏览器名或 None, cookie 文件或 None),两者至多一个生效。
     """
     if raw is not None:
         cookies = None if raw.lower() in ("n", "none") else raw
         save_state(settings.home, cookies_browser=cookies or "")
-        return cookies
+        return cookies, None
+    own = cookie_path(settings.home)
+    if own.is_file():
+        print(f"→ 字幕登录态:earshot 扫码登录({own.name};失效重扫 earshot bililogin)")
+        return None, own
     remembered = load_state(settings.home).get("cookies_browser")
     if remembered is not None:
-        print(f"→ 字幕登录态:{remembered or '匿名'}(上次的选择;--cookies-from-browser <名|none> 可改)")
-        return remembered or None
+        print(f"→ 字幕登录态:{remembered or '匿名'}(上次的选择;免权限路线 earshot bililogin)")
+        return remembered or None, None
     if _interactive():
-        ans = _prompt("字幕登录态浏览器(拉 AI 字幕用;回车=chrome,输 n 匿名;记住,之后不再问)", default="chrome")
+        ans = _prompt(
+            "字幕登录态(拉 AI 字幕用;推荐先 earshot bililogin 扫码;或输浏览器名,回车=chrome,输 n 匿名;记住,之后不再问)",
+            default="chrome",
+        )
         cookies = None if ans.lower() in ("n", "none") else ans
         save_state(settings.home, cookies_browser=cookies or "")
-        return cookies
-    return None
+        return cookies, None
+    return None, None
+
+
+def cmd_bililogin(args: argparse.Namespace, settings: Settings) -> int:
+    """B站扫码登录:二维码终端直出,cookie 落自有文件,video/ocr 自动使用。"""
+    try:
+        path = run_login(settings.home)
+    except QRLoginError as e:
+        print(f"✗ {e}")
+        return EXIT_FAIL
+    print(f"✓ 登录态已存 {path}")
+    print("→ video/ocr 自动使用;失效(拉不到 ai-zh)时重跑 earshot bililogin")
+    return EXIT_OK
 
 
 def cmd_video(args: argparse.Namespace, settings: Settings) -> int:
@@ -548,9 +574,9 @@ def cmd_video(args: argparse.Namespace, settings: Settings) -> int:
         if not url:
             print("✗ 未提供链接")
             return EXIT_FAIL
-    cookies = _resolve_cookies(args.cookies_from_browser, settings)
+    cookies_browser, cookies_file = _resolve_login(args.cookies_from_browser, settings)
     try:
-        meta, segments = fetch_video_note(url, cookies)
+        meta, segments = fetch_video_note(url, cookies_browser, cookies_file)
     except SubtitleError as e:
         print(f"✗ {e}")
         return EXIT_FAIL
@@ -606,8 +632,13 @@ def cmd_ocr(args: argparse.Namespace, settings: Settings) -> int:
     tmp_dir = settings.home / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     if url_mode:
+        cookies_file = None
+        if not args.cookies_from_browser:  # 显式旗标优先;否则扫码登录的 cookie 文件顶上
+            own = cookie_path(settings.home)
+            if own.is_file():
+                cookies_file = own
         try:
-            dl = download_video(target, tmp_dir, cookies_browser=args.cookies_from_browser)
+            dl = download_video(target, tmp_dir, cookies_browser=args.cookies_from_browser, cookies_file=cookies_file)
         except HardsubError as e:
             print(f"✗ {e}")
             return EXIT_FAIL
@@ -843,6 +874,7 @@ def main(argv: list[str] | None = None) -> int:
         "ocr": cmd_ocr,
         "deliver": cmd_deliver,
         "login": cmd_login,
+        "bililogin": cmd_bililogin,
         "update": cmd_update,
         "logout": cmd_logout,
         "me": cmd_me,

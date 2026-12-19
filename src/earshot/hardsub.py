@@ -305,8 +305,19 @@ def _is_cookie_load_error(msg: str) -> bool:
     return "failed to load cookies" in low or "cookies database" in low
 
 
-def download_video(url: str, dst_dir: Path, cookies_browser: str | None = None) -> DownloadedVideo:
+def download_video(
+    url: str,
+    dst_dir: Path,
+    cookies_browser: str | None = None,
+    cookies_file: Path | None = None,
+) -> DownloadedVideo:
     """yt-dlp 下载视频到 dst_dir(合并为 mp4),返回路径与元信息。
+
+    Args:
+        url: 视频链接。
+        dst_dir: 下载落盘目录。
+        cookies_browser: 浏览器名(chrome/safari/firefox/edge),登录态视频需要。
+        cookies_file: Netscape cookie 文件(earshot bililogin 产物),与浏览器名二选一。
 
     Raises:
         HardsubError: 下载失败。
@@ -334,18 +345,26 @@ def download_video(url: str, dst_dir: Path, cookies_browser: str | None = None) 
         opts["ffmpeg_location"] = exe  # 系统无 PATH ffmpeg 时 yt-dlp 也能完成合并
     if cookies_browser:
         opts["cookiesfrombrowser"] = (cookies_browser,)
+    elif cookies_file is not None:
+        opts["cookiefile"] = str(cookies_file)
     try:
         info = yt_dlp.YoutubeDL(opts).extract_info(url, download=True)
     except Exception as e:  # yt_dlp 异常族庞大,统一收口
-        if not (cookies_browser and _is_cookie_load_error(str(e))):
+        if not _is_cookie_load_error(str(e)):
             for part in dst_dir.glob(f"ocr-{ts}.*"):  # 失败也清掉 .part 半成品
                 part.unlink(missing_ok=True)
             msg = f"视频下载失败: {e}"
             raise HardsubError(msg) from e
-        # cookie 库读不到(macOS TCC 拦截,同 subtitle 注释)降级匿名重试,公开视频照样可下
-        print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截),改用匿名下载")
-        print(f"  → 恢复登录态:系统设置→隐私与安全性→完全磁盘访问权限,给{terminal_app_name()}打勾,完全退出重开后再跑")
+        # 登录态读不到 ≠ 视频下不到:降级匿名重试,公开视频照样可下(同 subtitle 注释)
+        if cookies_browser:
+            # macOS 对浏览器数据目录有隐私保护(TCC),见 subtitle.fetch_video_note 注释
+            print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截),改用匿名下载")
+            print(f"  → 免权限路线:earshot bililogin 扫码登录;或给{terminal_app_name()}开完全磁盘访问权限后重开")
+        else:
+            name = cookies_file.name if cookies_file else ""
+            print(f"⚠ 登录态 cookie 文件({name})读取失败,改用匿名下载(失效重扫:earshot bililogin)")
         opts.pop("cookiesfrombrowser", None)
+        opts.pop("cookiefile", None)
         try:
             info = yt_dlp.YoutubeDL(opts).extract_info(url, download=True)
         except Exception as retry_err:

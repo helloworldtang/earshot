@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -138,13 +139,18 @@ def _is_cookie_load_error(msg: str) -> bool:
     return "failed to load cookies" in low or "cookies database" in low
 
 
-def fetch_video_note(url: str, cookies_browser: str | None = None) -> tuple[VideoMeta, list[Segment]]:
+def fetch_video_note(
+    url: str,
+    cookies_browser: str | None = None,
+    cookies_file: Path | None = None,
+) -> tuple[VideoMeta, list[Segment]]:
     """拉取视频字幕,返回 (元信息, Segment 列表)。
 
     Args:
         url: 视频链接(B站等 yt-dlp 支持的平台)。
         cookies_browser: 浏览器名(chrome/safari/firefox/edge),拉 ai-zh AI 字幕
             通常需要登录态;None 则匿名尝试。cookie 库读不到时自动降级匿名重试。
+        cookies_file: Netscape cookie 文件(earshot bililogin 产物),与浏览器名二选一。
 
     Raises:
         SubtitleError: 提取失败或无可用字幕。
@@ -163,19 +169,25 @@ def fetch_video_note(url: str, cookies_browser: str | None = None) -> tuple[Vide
     }
     if cookies_browser:
         opts["cookiesfrombrowser"] = (cookies_browser,)
+    elif cookies_file is not None:
+        opts["cookiefile"] = str(cookies_file)
     try:
         info = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
     except Exception as e:  # yt_dlp 异常族庞大,统一收口
-        if not (cookies_browser and _is_cookie_load_error(str(e))):
+        if not _is_cookie_load_error(str(e)):
             msg = f"yt-dlp 提取失败: {e}"
             raise SubtitleError(msg) from e
-        # cookie 库读不到 ≠ 视频拉不到:macOS 对 Chrome 数据目录有隐私保护(TCC),
-        # 终端无「完全磁盘访问权限」时连 Cookies 文件枚举都被拒,yt-dlp 误报
-        # "could not find chrome cookies database"。降级匿名重试,人工字幕仍可拉到。
-        app = terminal_app_name()
-        print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截),改用匿名拉取")
-        print(f"  → 恢复 AI 字幕登录态:系统设置→隐私与安全性→完全磁盘访问权限,给{app}打勾,完全退出重开{app}后再跑")
+        # 登录态读不到 ≠ 视频拉不到:降级匿名重试,人工字幕仍可拉到。
+        if cookies_browser:
+            # macOS 对 Chrome 数据目录有隐私保护(TCC),终端无「完全磁盘访问权限」
+            # 时连 Cookies 文件枚举都被拒,yt-dlp 误报 "could not find … cookies database"。
+            print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截),改用匿名拉取")
+            print(f"  → 免权限路线:earshot bililogin 扫码登录;或给{terminal_app_name()}开完全磁盘访问权限后重开")
+        else:
+            name = cookies_file.name if cookies_file else ""
+            print(f"⚠ 登录态 cookie 文件({name})读取失败,改用匿名拉取(失效重扫:earshot bililogin)")
         opts.pop("cookiesfrombrowser", None)
+        opts.pop("cookiefile", None)
         try:
             info = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
         except Exception as retry_err:
@@ -200,8 +212,10 @@ def fetch_video_note(url: str, cookies_browser: str | None = None) -> tuple[Vide
     track = choose_subtitle(tracks)
     if track is None:
         hints = []
-        if not cookies_browser:
-            hints.append("试试 --cookies-from-browser chrome(AI 字幕通常需要登录态)")
+        if not (cookies_browser or cookies_file):
+            hints.append(
+                "AI 字幕需要登录态:earshot bililogin 扫码登录(推荐,免浏览器权限)或 --cookies-from-browser chrome"
+            )
         hints.append(
             "若字幕是烧在画面里的硬字幕(播放器右下角无 CC 开关),字幕轨本来就不存在,"
             "请改用 earshot ocr <视频链接>(画面OCR提取)"

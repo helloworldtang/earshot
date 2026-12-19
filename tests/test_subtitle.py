@@ -109,7 +109,7 @@ def _install_yt_dlp_stub(
 
         def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
             calls.append(dict(self.opts))
-            if "cookiesfrombrowser" in self.opts:
+            if "cookiesfrombrowser" in self.opts or "cookiefile" in self.opts:
                 if cookie_error:
                     raise RuntimeError('ERROR: could not find chrome cookies database in "/x"')
                 raise RuntimeError("Unsupported URL")
@@ -147,3 +147,16 @@ def test_fetch_non_cookie_error_no_anonymous_retry(monkeypatch: pytest.MonkeyPat
     with pytest.raises(SubtitleError, match="yt-dlp 提取失败"):
         fetch_video_note("https://x/v", "chrome")
     assert len(calls) == 1  # 非 cookie 类失败(如链接不支持)重试匿名无意义,不重试
+
+
+def test_fetch_cookie_file_used_then_falls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _install_yt_dlp_stub(monkeypatch, anonymous_ok=True)
+    f = tmp_path / "cookies-bilibili.txt"
+    f.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    meta, segments = fetch_video_note("https://x/v", None, cookies_file=f)
+    assert [s.text for s in segments] == ["第一句", "第二句"]
+    assert "cookiefile" in calls[0] and len(calls) == 2  # 文件读不到 → 匿名重试
+    out = capsys.readouterr().out
+    assert "earshot bililogin" in out  # 指引指向重扫,而非系统权限

@@ -89,7 +89,7 @@ def test_video_no_subtitle_tracks_hints_ocr(monkeypatch: pytest.MonkeyPatch, cap
     from earshot.subtitle import VideoMeta
 
     meta = VideoMeta(title="硬字幕视频", uploader="u", duration_s=1.0, url="https://b23.tv/x", subtitle_lang="")
-    monkeypatch.setattr(cli, "fetch_video_note", lambda _url, _cookies: (meta, []))
+    monkeypatch.setattr(cli, "fetch_video_note", lambda _url, _cookies, _file: (meta, []))
     args = cli.build_parser().parse_args(["video", "https://b23.tv/x", "-y"])
     rc = cli.cmd_video(args, _settings())
     out = capsys.readouterr().out
@@ -163,12 +163,12 @@ def _settings_home(home: Path) -> Settings:
     )
 
 
-def test_resolve_cookies_asks_once_then_remembers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_resolve_login_asks_once_then_remembers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """交互问一次后落盘记忆:第二次起不再问,静默沿用上次选择。"""
     settings = _settings_home(tmp_path)
     monkeypatch.setattr(cli, "_interactive", lambda: True)
     monkeypatch.setattr(cli, "_prompt", lambda *a, **k: "safari")
-    assert cli._resolve_cookies(None, settings) == "safari"
+    assert cli._resolve_login(None, settings) == ("safari", None)
     prompts: list[object] = []
 
     def _record_prompt(*a: object, **_k: object) -> str:
@@ -176,16 +176,27 @@ def test_resolve_cookies_asks_once_then_remembers(monkeypatch: pytest.MonkeyPatc
         return "chrome"
 
     monkeypatch.setattr(cli, "_prompt", _record_prompt)
-    assert cli._resolve_cookies(None, settings) == "safari"  # 记忆生效
+    assert cli._resolve_login(None, settings) == ("safari", None)  # 记忆生效
     assert not prompts
 
 
-def test_resolve_cookies_explicit_none_overrides_and_persists(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_resolve_login_explicit_none_overrides_and_persists(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """显式 --cookies-from-browser none 走匿名并覆盖记忆;之后无旗标也沿用匿名。"""
     from earshot.config import load_state
 
     settings = _settings_home(tmp_path)
     monkeypatch.setattr(cli, "_interactive", lambda: True)
-    assert cli._resolve_cookies("none", settings) is None
+    assert cli._resolve_login("none", settings) == (None, None)
     assert load_state(settings.home)["cookies_browser"] == ""
-    assert cli._resolve_cookies(None, settings) is None  # 匿名也被记住,且不再追问
+    assert cli._resolve_login(None, settings) == (None, None)  # 匿名也被记住,且不再追问
+
+
+def test_resolve_login_own_cookie_file_beats_remembered_browser(tmp_path: Path) -> None:
+    """扫码登录的 cookie 文件排在前:自持路线免 TCC,优先于浏览器记忆。"""
+    from earshot.config import save_state
+    from earshot.qrlogin import cookie_path
+
+    settings = _settings_home(tmp_path)
+    save_state(settings.home, cookies_browser="chrome")
+    cookie_path(settings.home).write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    assert cli._resolve_login(None, settings) == (None, cookie_path(settings.home))
