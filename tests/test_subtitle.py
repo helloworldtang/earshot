@@ -175,4 +175,5 @@ def test_fetch_denied_login_grant_retries_with_browser(monkeypatch: pytest.Monke
     meta, segments = fetch_video_note("https://x/v", "chrome")
     assert [s.text for s in segments] == ["第一句", "第二句"]
     assert len(calls) == 2
-    assert "cookiesfrombrowser" in calls[0] and "cookiesfrombrowser" in calls[1]
+    assert calls[0]["cookiesfrombrowser"] == ("chrome",)
+    assert calls[1]["cookiesfrombrowser"] == ("chrome",)  # 必须元组;裸字符串会被 yt-dlp 按字符拆参(6 字母=6 参数)

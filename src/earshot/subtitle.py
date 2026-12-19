@@ -190,7 +190,7 @@ def fetch_video_note(
             name = cookies_file.name if cookies_file else ""
             print(f"⚠ 登录态 cookie 文件({name})读取失败,改用匿名拉取(失效重扫:earshot bililogin)")
         if next_browser:
-            opts["cookiesfrombrowser"] = next_browser
+            opts["cookiesfrombrowser"] = (next_browser,)  # yt-dlp 契约:元组(名,档,环,容器),裸字符串会被按字符拆参
         elif next_file:
             opts["cookiefile"] = str(next_file)
         else:

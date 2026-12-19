@@ -227,20 +227,28 @@ def test_extract_frames_timestamps(tmp_path: Path) -> None:
 # ---------- download_video:cookie 库读不到时的匿名降级(替身 yt-dlp) ----------
 
 
-def _install_yt_dlp_stub(monkeypatch: pytest.MonkeyPatch, anonymous_ok: bool) -> list[dict[str, Any]]:
-    """替身 yt_dlp 模块:带登录态即报 cookie 库读不到(macOS TCC 场景),匿名按 anonymous_ok 决定成败。"""
+def _install_yt_dlp_stub(
+    monkeypatch: pytest.MonkeyPatch, anonymous_ok: bool, cookie_fail_times: int | None = None
+) -> list[dict[str, Any]]:
+    """替身 yt_dlp 模块:带登录态即报 cookie 库读不到(可限次数),匿名按 anonymous_ok 决定成败。"""
     calls: list[dict[str, Any]] = []
+    cookie_fail_count = 0
 
     class _StubYDL:
         def __init__(self, opts: dict[str, Any]) -> None:
             self.opts = opts
 
         def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            nonlocal cookie_fail_count
             calls.append(dict(self.opts))
-            if "cookiesfrombrowser" in self.opts:
-                # 模拟下载中断现场:留一个 .part 半成品,验证失败路径会清掉
-                Path(self.opts["outtmpl"].replace("%(ext)s", "part")).write_bytes(b"")
-                raise RuntimeError('ERROR: could not find chrome cookies database in "/x"')
+            if "cookiesfrombrowser" in self.opts or "cookiefile" in self.opts:
+                if cookie_fail_times is None or cookie_fail_count < cookie_fail_times:
+                    cookie_fail_count += 1
+                    # 模拟下载中断现场:留一个 .part 半成品,验证失败路径会清掉
+                    Path(self.opts["outtmpl"].replace("%(ext)s", "part")).write_bytes(b"")
+                    raise RuntimeError('ERROR: could not find chrome cookies database in "/x"')
+                Path(self.opts["outtmpl"].replace("%(ext)s", "mp4")).write_bytes(b"")  # 授权后放行,产出物
+                return {"title": "测试视频", "uploader": "UP主", "duration": 6.0}
             if not anonymous_ok:
                 raise RuntimeError("network unreachable")
             Path(self.opts["outtmpl"].replace("%(ext)s", "mp4")).write_bytes(b"")  # 下载产物
@@ -268,3 +276,18 @@ def test_download_video_cookie_error_and_anonymous_also_fails(monkeypatch: pytes
     with pytest.raises(HardsubError, match="重试同样失败"):
         download_video("https://x/v", tmp_path, cookies_browser="chrome")
     assert not list(tmp_path.glob("ocr-*.part"))  # 两次尝试留下的 .part 半成品已清干净
+
+
+def test_download_video_denied_login_grant_retries_with_browser(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """弹框授权生效后:重试继续带浏览器登录态(元组形态),而不是降级匿名。"""
+    from earshot import hardsub
+
+    calls = _install_yt_dlp_stub(monkeypatch, anonymous_ok=True, cookie_fail_times=1)
+    monkeypatch.setattr(hardsub, "resolve_denied_login", lambda _b: ("chrome", None))
+    dl = download_video("https://x/v", tmp_path, cookies_browser="chrome")
+    assert dl.title == "测试视频"
+    assert len(calls) == 2
+    assert calls[0]["cookiesfrombrowser"] == ("chrome",)
+    assert calls[1]["cookiesfrombrowser"] == ("chrome",)  # 必须元组;裸字符串会被 yt-dlp 按字符拆参
