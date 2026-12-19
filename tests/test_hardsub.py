@@ -1,6 +1,8 @@
-"""hardsub 模块单测:纯函数 + 假引擎注入 + ffmpeg 真进程(无 ffmpeg 环境跳过)。"""
+"""hardsub 模块单测:纯函数 + 假引擎注入 + ffmpeg 真进程(无 ffmpeg 环境跳过)+ 下载降级(替身 yt-dlp)。"""
 
+import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -12,6 +14,7 @@ from earshot.hardsub import (
     HardsubError,
     _parse_ocr_result,
     build_vf_chain,
+    download_video,
     extract_frames,
     is_url,
     merge_frame_ocr,
@@ -219,3 +222,49 @@ def test_extract_frames_timestamps(tmp_path: Path) -> None:
     frames = extract_frames(video, tmp_path / "frames", fps=1.0, region="bottom")
     assert [t for t, _ in frames] == pytest.approx([0.0, 1.0, 2.0])
     assert all(p.is_file() and p.name.startswith("f") for _, p in frames)
+
+
+# ---------- download_video:cookie 库读不到时的匿名降级(替身 yt-dlp) ----------
+
+
+def _install_yt_dlp_stub(monkeypatch: pytest.MonkeyPatch, anonymous_ok: bool) -> list[dict[str, Any]]:
+    """替身 yt_dlp 模块:带登录态即报 cookie 库读不到(macOS TCC 场景),匿名按 anonymous_ok 决定成败。"""
+    calls: list[dict[str, Any]] = []
+
+    class _StubYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            calls.append(dict(self.opts))
+            if "cookiesfrombrowser" in self.opts:
+                # 模拟下载中断现场:留一个 .part 半成品,验证失败路径会清掉
+                Path(self.opts["outtmpl"].replace("%(ext)s", "part")).write_bytes(b"")
+                raise RuntimeError('ERROR: could not find chrome cookies database in "/x"')
+            if not anonymous_ok:
+                raise RuntimeError("network unreachable")
+            Path(self.opts["outtmpl"].replace("%(ext)s", "mp4")).write_bytes(b"")  # 下载产物
+            return {"title": "测试视频", "uploader": "UP主", "duration": 6.0}
+
+    stub = ModuleType("yt_dlp")
+    stub.YoutubeDL = _StubYDL  # type: ignore[attr-defined] # 动态属性:替身模块不受类型约束
+    monkeypatch.setitem(sys.modules, "yt_dlp", stub)
+    return calls
+
+
+def test_download_video_cookie_db_unreadable_falls_back_to_anonymous(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _install_yt_dlp_stub(monkeypatch, anonymous_ok=True)
+    dl = download_video("https://x/v", tmp_path, cookies_browser="chrome")
+    assert dl.title == "测试视频"
+    assert dl.path.suffix == ".mp4"
+    assert len(calls) == 2
+    assert "cookiesfrombrowser" in calls[0] and "cookiesfrombrowser" not in calls[1]
+
+
+def test_download_video_cookie_error_and_anonymous_also_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _install_yt_dlp_stub(monkeypatch, anonymous_ok=False)
+    with pytest.raises(HardsubError, match="匿名重试"):
+        download_video("https://x/v", tmp_path, cookies_browser="chrome")
+    assert not list(tmp_path.glob("ocr-*.part"))  # 两次尝试留下的 .part 半成品已清干净

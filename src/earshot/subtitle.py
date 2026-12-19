@@ -131,13 +131,19 @@ def _to_seconds(m: re.Match[str]) -> float:
     return int(m["h"]) * 3600 + int(m["m"]) * 60 + int(m["s"]) + int(m["ms"]) / 1000.0
 
 
+def _is_cookie_load_error(msg: str) -> bool:
+    """yt-dlp cookie 库读取类失败("failed to load cookies"/"could not find … cookies database")。"""
+    low = msg.lower()
+    return "failed to load cookies" in low or "cookies database" in low
+
+
 def fetch_video_note(url: str, cookies_browser: str | None = None) -> tuple[VideoMeta, list[Segment]]:
     """拉取视频字幕,返回 (元信息, Segment 列表)。
 
     Args:
         url: 视频链接(B站等 yt-dlp 支持的平台)。
         cookies_browser: 浏览器名(chrome/safari/firefox/edge),拉 ai-zh AI 字幕
-            通常需要登录态;None 则匿名尝试。
+            通常需要登录态;None 则匿名尝试。cookie 库读不到时自动降级匿名重试。
 
     Raises:
         SubtitleError: 提取失败或无可用字幕。
@@ -159,8 +165,20 @@ def fetch_video_note(url: str, cookies_browser: str | None = None) -> tuple[Vide
     try:
         info = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
     except Exception as e:  # yt_dlp 异常族庞大,统一收口
-        msg = f"yt-dlp 提取失败: {e}"
-        raise SubtitleError(msg) from e
+        if not (cookies_browser and _is_cookie_load_error(str(e))):
+            msg = f"yt-dlp 提取失败: {e}"
+            raise SubtitleError(msg) from e
+        # cookie 库读不到 ≠ 视频拉不到:macOS 对 Chrome 数据目录有隐私保护(TCC),
+        # 终端无「完全磁盘访问权限」时连 Cookies 文件枚举都被拒,yt-dlp 误报
+        # "could not find chrome cookies database"。降级匿名重试,人工字幕仍可拉到。
+        print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截),改用匿名拉取")
+        print("  → 恢复 AI 字幕登录态:系统设置→隐私与安全性→完全磁盘访问权限,给终端 App 打勾后重开终端")
+        opts.pop("cookiesfrombrowser", None)
+        try:
+            info = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
+        except Exception as retry_err:
+            msg = f"yt-dlp 提取失败(匿名重试同样失败): {retry_err}"
+            raise SubtitleError(msg) from retry_err
     if not info:
         msg = "yt-dlp 未返回视频信息"
         raise SubtitleError(msg)

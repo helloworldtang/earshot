@@ -1,6 +1,18 @@
-"""subtitle 模块单测:bcc/srt 解析 + 字幕轨选择(纯函数,无网络)。"""
+"""subtitle 模块单测:bcc/srt 解析 + 字幕轨选择(纯函数,无网络)+ fetch 登录态降级(替身 yt-dlp)。"""
 
-from earshot.subtitle import _Track, choose_subtitle, parse_subtitle
+import sys
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+from earshot.subtitle import (
+    SubtitleError,
+    _Track,
+    choose_subtitle,
+    fetch_video_note,
+    parse_subtitle,
+)
 from earshot.transcribe import Segment
 
 BCC = """{"body": [
@@ -69,3 +81,69 @@ def test_choose_returns_none_when_no_parsable() -> None:
 def test_segment_dataclass_smoke() -> None:
     seg = Segment(start_s=0, end_s=1, text="t")
     assert (seg.start_s, seg.end_s, seg.text) == (0, 1, "t")
+
+
+# ---------- fetch_video_note:cookie 库读不到时的匿名降级 ----------
+
+_VIDEO_INFO: dict[str, Any] = {
+    "title": "测试视频",
+    "uploader": "UP主",
+    "duration": 6.0,
+    "subtitles": {"zh-CN": [{"ext": "srt", "url": "", "data": SRT}]},
+    "automatic_captions": {},
+    "chapters": [],
+}
+
+
+def _install_yt_dlp_stub(
+    monkeypatch: pytest.MonkeyPatch,
+    anonymous_ok: bool = True,
+    cookie_error: bool = True,
+) -> list[dict[str, Any]]:
+    """替身 yt_dlp 模块:带登录态按 cookie_error 报错,匿名按 anonymous_ok 决定成败;返回调用快照。"""
+    calls: list[dict[str, Any]] = []
+
+    class _StubYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            calls.append(dict(self.opts))
+            if "cookiesfrombrowser" in self.opts:
+                if cookie_error:
+                    raise RuntimeError('ERROR: could not find chrome cookies database in "/x"')
+                raise RuntimeError("Unsupported URL")
+            if not anonymous_ok:
+                raise RuntimeError("network unreachable")
+            return dict(_VIDEO_INFO)
+
+    stub = ModuleType("yt_dlp")
+    stub.YoutubeDL = _StubYDL  # type: ignore[attr-defined] # 动态属性:替身模块不受类型约束
+    monkeypatch.setitem(sys.modules, "yt_dlp", stub)
+    return calls
+
+
+def test_fetch_cookie_db_unreadable_falls_back_to_anonymous(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _install_yt_dlp_stub(monkeypatch, anonymous_ok=True)
+    meta, segments = fetch_video_note("https://x/v", "chrome")
+    assert [s.text for s in segments] == ["第一句", "第二句"]
+    assert meta.subtitle_lang == "zh-CN"
+    assert len(calls) == 2
+    assert "cookiesfrombrowser" in calls[0] and "cookiesfrombrowser" not in calls[1]
+    out = capsys.readouterr().out
+    assert "匿名拉取" in out and "完全磁盘访问权限" in out
+
+
+def test_fetch_cookie_error_and_anonymous_also_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_yt_dlp_stub(monkeypatch, anonymous_ok=False)
+    with pytest.raises(SubtitleError, match="匿名重试"):
+        fetch_video_note("https://x/v", "chrome")
+
+
+def test_fetch_non_cookie_error_no_anonymous_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _install_yt_dlp_stub(monkeypatch, cookie_error=False)
+    with pytest.raises(SubtitleError, match="yt-dlp 提取失败"):
+        fetch_video_note("https://x/v", "chrome")
+    assert len(calls) == 1  # 非 cookie 类失败(如链接不支持)重试匿名无意义,不重试

@@ -298,6 +298,12 @@ def make_rapidocr_engine() -> OcrEngine:
     return run
 
 
+def _is_cookie_load_error(msg: str) -> bool:
+    """yt-dlp cookie 库读取类失败(与 subtitle._is_cookie_load_error 同判据)。"""
+    low = msg.lower()
+    return "failed to load cookies" in low or "cookies database" in low
+
+
 def download_video(url: str, dst_dir: Path, cookies_browser: str | None = None) -> DownloadedVideo:
     """yt-dlp 下载视频到 dst_dir(合并为 mp4),返回路径与元信息。
 
@@ -330,10 +336,21 @@ def download_video(url: str, dst_dir: Path, cookies_browser: str | None = None) 
     try:
         info = yt_dlp.YoutubeDL(opts).extract_info(url, download=True)
     except Exception as e:  # yt_dlp 异常族庞大,统一收口
-        for part in dst_dir.glob(f"ocr-{ts}.*"):  # 失败也清掉 .part 半成品
-            part.unlink(missing_ok=True)
-        msg = f"视频下载失败: {e}"
-        raise HardsubError(msg) from e
+        if not (cookies_browser and _is_cookie_load_error(str(e))):
+            for part in dst_dir.glob(f"ocr-{ts}.*"):  # 失败也清掉 .part 半成品
+                part.unlink(missing_ok=True)
+            msg = f"视频下载失败: {e}"
+            raise HardsubError(msg) from e
+        # cookie 库读不到(macOS TCC 拦截,同 subtitle 注释)降级匿名重试,公开视频照样可下
+        print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截),改用匿名下载")
+        opts.pop("cookiesfrombrowser", None)
+        try:
+            info = yt_dlp.YoutubeDL(opts).extract_info(url, download=True)
+        except Exception as retry_err:
+            for part in dst_dir.glob(f"ocr-{ts}.*"):  # 两次尝试的 .part 半成品一并清掉
+                part.unlink(missing_ok=True)
+            msg = f"视频下载失败(匿名重试同样失败): {retry_err}"
+            raise HardsubError(msg) from retry_err
     if not info:
         msg = "yt-dlp 未返回视频信息"
         raise HardsubError(msg)

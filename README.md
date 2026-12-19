@@ -170,6 +170,8 @@ earshot listen --note "B站·xxx第3期"
 
 # B站等视频链接直拉字幕(高信噪比:无环境噪音/打断;AI 字幕需登录态)
 earshot video "https://www.bilibili.com/video/BVxxxx" --cookies-from-browser chrome
+# macOS 上登录态读不到时自动降级匿名(人工字幕仍可拉);要拉 AI 字幕需给终端 App 开
+# 「完全磁盘访问权限」(系统设置→隐私与安全性,Chrome 数据目录受系统隐私保护)后重开终端
 
 # 硬字幕视频 OCR 提取(字幕烧在画面里、无音轨;本地文件或链接均可,链接模式下载完即删不留全片)
 earshot ocr ./录屏.mp4
