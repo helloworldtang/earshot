@@ -7,6 +7,7 @@ from earshot.config import (
     DEFAULT_EXOMIND_BASE_URL,
     load_exomind_config,
     load_settings,
+    terminal_app_name,
 )
 
 
@@ -57,3 +58,12 @@ def test_load_exomind_config_drops_non_string_values(tmp_path: Path) -> None:
     cfg = tmp_path / "config.json"
     cfg.write_text(json.dumps({"api_key": "ok", "port": 8080, "nested": {"a": 1}}), encoding="utf-8")
     assert load_exomind_config(cfg) == {"api_key": "ok"}
+
+
+def test_terminal_app_name_mapping() -> None:
+    assert terminal_app_name({"TERM_PROGRAM": "iTerm.app"}) == "iTerm"
+    assert terminal_app_name({"TERM_PROGRAM": "Apple_Terminal"}) == "终端(Terminal)"
+    assert terminal_app_name({"TERM_PROGRAM": "vscode"}) == "VS Code"
+    assert terminal_app_name({"TERM_PROGRAM": "WarpTerminal"}) == "Warp"
+    assert terminal_app_name({"TERM_PROGRAM": "unknown-x"}) == "终端 App"  # 未知名回落通用说法
+    assert terminal_app_name({}) == "终端 App"

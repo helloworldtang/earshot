@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from earshot.config import terminal_app_name
 from earshot.transcribe import Segment
 
 # 人工字幕优先于 AI 字幕;同组内先列者优先
@@ -171,8 +172,9 @@ def fetch_video_note(url: str, cookies_browser: str | None = None) -> tuple[Vide
         # cookie 库读不到 ≠ 视频拉不到:macOS 对 Chrome 数据目录有隐私保护(TCC),
         # 终端无「完全磁盘访问权限」时连 Cookies 文件枚举都被拒,yt-dlp 误报
         # "could not find chrome cookies database"。降级匿名重试,人工字幕仍可拉到。
+        app = terminal_app_name()
         print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截),改用匿名拉取")
-        print("  → 恢复 AI 字幕登录态:系统设置→隐私与安全性→完全磁盘访问权限,给终端 App 打勾后重开终端")
+        print(f"  → 恢复 AI 字幕登录态:系统设置→隐私与安全性→完全磁盘访问权限,给{app}打勾,完全退出重开{app}后再跑")
         opts.pop("cookiesfrombrowser", None)
         try:
             info = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)

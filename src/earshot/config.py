@@ -117,3 +117,21 @@ def load_exomind_config(path: Path | None = None) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
     return {k: v for k, v in raw.items() if isinstance(v, str)}
+
+
+_TERMINAL_APP_NAMES = {
+    "Apple_Terminal": "终端(Terminal)",
+    "iTerm.app": "iTerm",
+    "vscode": "VS Code",
+    "WarpTerminal": "Warp",
+}
+
+
+def terminal_app_name(env: dict[str, str] | None = None) -> str:
+    """宿主终端 App 的展示名(macOS TCC 恢复指引用)。
+
+    cookie 库能否读取取决于宿主 App 的「完全磁盘访问权限」授权,指引须点名
+    具体 App 才可操作;TERM_PROGRAM 未知或缺失时给通用说法。
+    """
+    e = dict(os.environ) if env is None else env
+    return _TERMINAL_APP_NAMES.get(e.get("TERM_PROGRAM", ""), "终端 App")

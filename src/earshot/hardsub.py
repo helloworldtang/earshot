@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from earshot.config import terminal_app_name
 from earshot.extract import ffmpeg_exe
 from earshot.transcribe import Segment
 
@@ -343,6 +344,7 @@ def download_video(url: str, dst_dir: Path, cookies_browser: str | None = None) 
             raise HardsubError(msg) from e
         # cookie 库读不到(macOS TCC 拦截,同 subtitle 注释)降级匿名重试,公开视频照样可下
         print(f"⚠ 登录态({cookies_browser})读不到 cookie 库(macOS 隐私保护拦截),改用匿名下载")
+        print(f"  → 恢复登录态:系统设置→隐私与安全性→完全磁盘访问权限,给{terminal_app_name()}打勾,完全退出重开后再跑")
         opts.pop("cookiesfrombrowser", None)
         try:
             info = yt_dlp.YoutubeDL(opts).extract_info(url, download=True)
